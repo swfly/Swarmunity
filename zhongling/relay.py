@@ -181,6 +181,8 @@ class _RelayState:
         self.cookie_ttl_sec: int = 7 * 24 * 3600
         self.failed_logins: dict[str, list[float]] = {}
         self.failed_node_logins: dict[str, list[float]] = {}
+        self.failed_tunnel_pairs: dict[tuple[str, str], list[float]] = {}
+        self.failed_tunnel_ips: dict[str, list[float]] = {}
         self.pending_ws_handshakes: int = 0
         # Per-node bounded LRU cache for content-hashed Vite bundles (`dist/*`) fetched over tunnels
         self.dist_cache: OrderedDict[tuple[str, str], tuple[str, bytes]] = OrderedDict()
@@ -761,6 +763,55 @@ class _RelayState:
         nid = (node_id or "").strip()
         if nid:
             self.failed_node_logins.pop(nid, None)
+
+    def check_tunnel_ip_flood(self, client_ip: str) -> bool:
+        """High-threshold IP flood guard for /tunnel/ws so one stale node behind CGNAT/office NAT
+        (retrying every 10s = 30/5min) never locks out healthy sibling nodes on the same public IP."""
+        now = time.time()
+        win = [t for t in self.failed_tunnel_ips.get(client_ip, []) if now - t < 300.0]
+        if win:
+            self.failed_tunnel_ips[client_ip] = win
+        else:
+            self.failed_tunnel_ips.pop(client_ip, None)
+        return len(win) < 60
+
+    def check_tunnel_rate_limit(self, client_ip: str, node_id: str) -> bool:
+        now = time.time()
+        key = (client_ip, (node_id or "").strip())
+        win = [t for t in self.failed_tunnel_pairs.get(key, []) if now - t < 300.0]
+        if win:
+            self.failed_tunnel_pairs[key] = win
+        else:
+            self.failed_tunnel_pairs.pop(key, None)
+        return len(win) < 10
+
+    def record_failed_tunnel(self, client_ip: str, node_id: str = "") -> None:
+        now = time.time()
+        if len(self.failed_tunnel_pairs) > 5000:
+            cutoff = now - 300.0
+            self.failed_tunnel_pairs = {
+                k: [t for t in v if t >= cutoff]
+                for k, v in self.failed_tunnel_pairs.items()
+                if any(t >= cutoff for t in v)
+            }
+        if len(self.failed_tunnel_ips) > 5000:
+            cutoff = now - 300.0
+            self.failed_tunnel_ips = {
+                k: [t for t in v if t >= cutoff]
+                for k, v in self.failed_tunnel_ips.items()
+                if any(t >= cutoff for t in v)
+            }
+        key = (client_ip, (node_id or "").strip())
+        pwin = [t for t in self.failed_tunnel_pairs.get(key, []) if now - t < 300.0]
+        pwin.append(now)
+        self.failed_tunnel_pairs[key] = pwin
+
+        iwin = [t for t in self.failed_tunnel_ips.get(client_ip, []) if now - t < 300.0]
+        iwin.append(now)
+        self.failed_tunnel_ips[client_ip] = iwin
+
+    def clear_failed_tunnel(self, client_ip: str, node_id: str = "") -> None:
+        self.failed_tunnel_pairs.pop((client_ip, (node_id or "").strip()), None)
 
     def verify_login(self, node_id: str, password: str) -> bool:
         cred = self.nodes.get(node_id.strip())
@@ -3242,7 +3293,7 @@ async def serve_static(subpath: str, request: Request):
 @app.websocket("/tunnel/ws")
 async def tunnel_websocket(ws: WebSocket):
     client_ip = _get_client_ip(ws.headers, ws.client)
-    if not relay_state.check_rate_limit(client_ip) or relay_state.pending_ws_handshakes >= 16:
+    if not relay_state.check_tunnel_ip_flood(client_ip) or relay_state.pending_ws_handshakes >= 16:
         await ws.close(code=4029, reason="Too many failed attempts or handshakes")
         return
 
@@ -3258,20 +3309,25 @@ async def tunnel_websocket(ws: WebSocket):
         raw_first = await asyncio.wait_for(ws.receive_text(), timeout=10.0)
         first = json.loads(raw_first)
         if first.get("type") != "auth":
-            relay_state.record_failed_login(client_ip)
+            relay_state.record_failed_tunnel(client_ip, "")
             await ws.close(code=4000, reason="Expected auth frame")
             return
         node_id = str(first.get("node_id") or "").strip()
         secret = str(first.get("secret") or "")
         hostname = str(first.get("hostname") or "")
 
+        if not relay_state.check_tunnel_rate_limit(client_ip, node_id):
+            await ws.send_text(json.dumps({"type": "auth_error", "detail": "隧道鉴权失败次数过多，请 5 分钟后再试"}))
+            await ws.close(code=4029, reason="Too many failed attempts")
+            return
+
         if not node_id or not relay_state.verify_tunnel(node_id, secret):
-            relay_state.record_failed_login(client_ip)
+            relay_state.record_failed_tunnel(client_ip, node_id)
             await ws.send_text(json.dumps({"type": "auth_error", "detail": "识别码或隧道密钥错误"}))
             await ws.close(code=4001, reason="Unauthorized")
             return
 
-        relay_state.clear_failed_logins(client_ip)
+        relay_state.clear_failed_tunnel(client_ip, node_id)
         relay_state.pending_ws_handshakes = max(0, relay_state.pending_ws_handshakes - 1)
         handshake_released = True
 

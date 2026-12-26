@@ -390,3 +390,17 @@ def test_video_preview_real_ffmpeg_faststart_and_cache_hit():
             with mock.patch.object(media_viewer, "detect_ffmpeg_capabilities", side_effect=AssertionError("should not probe ffmpeg on cache hit")):
                 out2, tag2 = media_viewer.get_or_build_video_preview(str(src), max_height=720, cache_dir=cdir)
             assert out2 == out1 and tag2 == "cache-hit"
+
+
+def test_tunnel_rate_limit_isolates_nodes_behind_shared_nat():
+    st = relay._RelayState()
+    shared_ip = "203.0.113.42"
+    for _ in range(12):
+        st.record_failed_tunnel(shared_ip, "stale-node")
+    # Stale node is blocked after 10 failures...
+    assert st.check_tunnel_rate_limit(shared_ip, "stale-node") is False
+    # ...but a healthy sibling node on the same CGNAT/office NAT IP is NOT locked out!
+    assert st.check_tunnel_ip_flood(shared_ip) is True
+    assert st.check_tunnel_rate_limit(shared_ip, "healthy-node") is True
+    # Web login rate limit for that IP is also unpoisoned
+    assert st.check_rate_limit(shared_ip, "healthy-node") is True
