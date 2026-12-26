@@ -27,6 +27,7 @@ import websockets
 from . import __version__
 from .config import BASE_DIR, DEFAULT_HOST, DEFAULT_PORT
 from .http_compress import is_compressible_content_type
+from .tunnel_proto import STREAM_CHUNK_BYTES, TUNNEL_CAPABILITIES, pack_binary_frame
 
 
 def normalize_relay_ws_url(raw_url: str) -> str:
@@ -109,6 +110,7 @@ async def run_bridge_forever(
                 except Exception:
                     pass
             sse_tasks: dict[str, asyncio.Task[None]] = {}
+            stream_tasks: dict[str, asyncio.Task[None]] = {}
             req_tasks: set[asyncio.Task[None]] = set()
             send_lock = asyncio.Lock()
 
@@ -126,6 +128,10 @@ async def run_bridge_forever(
                         async with send_lock:
                             await ws.send(json.dumps(payload, ensure_ascii=False))
 
+                    async def _send_bytes(frame: bytes) -> None:
+                        async with send_lock:
+                            await ws.send(frame)
+
                     # Authenticate outbound tunnel
                     await _send_json(
                         {
@@ -134,6 +140,7 @@ async def run_bridge_forever(
                             "secret": secret,
                             "hostname": hostname,
                             "version": __version__,
+                            "capabilities": list(TUNNEL_CAPABILITIES),
                         }
                     )
                     raw_ack = await asyncio.wait_for(ws.recv(), timeout=10.0)
@@ -145,12 +152,15 @@ async def run_bridge_forever(
                         continue
 
                     relay_caps = ack.get("capabilities")
-                    relay_supports_gz = isinstance(relay_caps, list) and "http_resp_gz" in relay_caps
-                    relay_supports_sse_gz = isinstance(relay_caps, list) and "sse_chunk_gz" in relay_caps
+                    cap_set = set(relay_caps) if isinstance(relay_caps, list) else set()
+                    relay_supports_gz = "http_resp_gz" in cap_set
+                    relay_supports_sse_gz = "sse_chunk_gz" in cap_set
+                    relay_supports_bin = "http_resp_bin" in cap_set
+                    relay_supports_stream_bin = "http_stream_bin" in cap_set
 
                     backoff = 1.0
                     print(
-                        f"  ✓ [Bridge] 已连上公网中转 (node_id={node_id}, host={hostname}) -> 本地 {local_base}",
+                        f"  ✓ [Bridge] 已连上公网中转 (node_id={node_id}, host={hostname}, bin={relay_supports_bin}, stream={relay_supports_stream_bin}) -> 本地 {local_base}",
                         flush=True,
                     )
 
@@ -172,6 +182,99 @@ async def run_bridge_forever(
                             # Leave unacked on Relay so it is redelivered once local 3721 is ready
                             pass
 
+                    _FORWARD_RESP_HEADERS = (
+                        "content-type",
+                        "content-disposition",
+                        "accept-ranges",
+                        "content-range",
+                        "cache-control",
+                        "etag",
+                        "last-modified",
+                        "x-swarmunity-preview",
+                        "x-swarmunity-media-cache",
+                        "server-timing",
+                    )
+
+                    async def _handle_http_stream_req(msg: dict[str, Any]) -> None:
+                        req_id = str(msg.get("id") or "")
+                        method = str(msg.get("method") or "GET").upper()
+                        path = str(msg.get("path") or "/")
+                        query = str(msg.get("query") or "")
+                        headers = dict(msg.get("headers") or {})
+                        headers.setdefault("accept-encoding", "identity")
+                        url = f"{local_base}{path}" + (f"?{query}" if query else "")
+                        t0 = time.perf_counter()
+                        started = False
+                        total_sent = 0
+                        try:
+                            async with http_client.stream(method=method, url=url, headers=headers) as resp:
+                                local_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                resp_headers: dict[str, str] = {}
+                                for hname in _FORWARD_RESP_HEADERS:
+                                    hval = resp.headers.get(hname)
+                                    if hval:
+                                        resp_headers[hname] = hval
+                                if resp.headers.get("content-length"):
+                                    resp_headers["content-length"] = resp.headers["content-length"]
+                                await _send_json(
+                                    {
+                                        "type": "http_stream_start",
+                                        "id": req_id,
+                                        "status": resp.status_code,
+                                        "headers": resp_headers,
+                                        "local_ms": local_ms,
+                                    }
+                                )
+                                started = True
+                                if method != "HEAD":
+                                    seq = 0
+                                    async for chunk in resp.aiter_bytes(chunk_size=STREAM_CHUNK_BYTES):
+                                        if not chunk:
+                                            continue
+                                        total_sent += len(chunk)
+                                        await _send_bytes(
+                                            pack_binary_frame(
+                                                {"type": "http_stream_chunk", "id": req_id, "seq": seq},
+                                                chunk,
+                                            )
+                                        )
+                                        seq += 1
+                            await _send_json(
+                                {
+                                    "type": "http_stream_end",
+                                    "id": req_id,
+                                    "total_bytes": total_sent,
+                                    "bridge_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                }
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            err_text = f"本机 Swarmunity UI ({local_base}) 流式读取失败：{exc}"
+                            try:
+                                if not started:
+                                    err_body = json.dumps({"detail": err_text}, ensure_ascii=False).encode("utf-8")
+                                    await _send_json(
+                                        {
+                                            "type": "http_stream_start",
+                                            "id": req_id,
+                                            "status": 503,
+                                            "headers": {
+                                                "content-type": "application/json",
+                                                "content-length": str(len(err_body)),
+                                            },
+                                            "local_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                        }
+                                    )
+                                    await _send_bytes(
+                                        pack_binary_frame({"type": "http_stream_chunk", "id": req_id, "seq": 0}, err_body)
+                                    )
+                                await _send_json({"type": "http_stream_end", "id": req_id, "error": err_text})
+                            except Exception:
+                                pass
+                        finally:
+                            stream_tasks.pop(req_id, None)
+
                     async def _handle_http_req(msg: dict[str, Any]) -> None:
                         req_id = str(msg.get("id") or "")
                         method = str(msg.get("method") or "GET").upper()
@@ -183,6 +286,7 @@ async def run_bridge_forever(
                         body = base64.b64decode(raw_b64) if raw_b64 else b""
 
                         url = f"{local_base}{path}" + (f"?{query}" if query else "")
+                        t0 = time.perf_counter()
                         try:
                             resp = await http_client.request(
                                 method=method,
@@ -190,16 +294,9 @@ async def run_bridge_forever(
                                 headers=headers,
                                 content=body if body else None,
                             )
+                            local_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                             resp_headers = {}
-                            for hname in (
-                                "content-type",
-                                "content-disposition",
-                                "accept-ranges",
-                                "content-range",
-                                "cache-control",
-                                "etag",
-                                "last-modified",
-                            ):
+                            for hname in _FORWARD_RESP_HEADERS:
                                 hval = resp.headers.get(hname)
                                 if hval:
                                     resp_headers[hname] = hval
@@ -217,30 +314,57 @@ async def run_bridge_forever(
                                 if len(gz_bytes) < len(payload_bytes):
                                     payload_bytes = gz_bytes
                                     body_gz = True
-                            out_msg: dict[str, Any] = {
-                                "type": "http_resp",
-                                "id": req_id,
-                                "status": resp.status_code,
-                                "headers": resp_headers,
-                                "body_b64": base64.b64encode(payload_bytes).decode("ascii") if payload_bytes else "",
-                            }
-                            if body_gz:
-                                out_msg["body_gz"] = True
-                            await _send_json(out_msg)
+                            if relay_supports_bin:
+                                hdr_meta: dict[str, Any] = {
+                                    "type": "http_resp_bin",
+                                    "id": req_id,
+                                    "status": resp.status_code,
+                                    "headers": resp_headers,
+                                    "local_ms": local_ms,
+                                }
+                                if body_gz:
+                                    hdr_meta["body_gz"] = True
+                                await _send_bytes(pack_binary_frame(hdr_meta, payload_bytes))
+                            else:
+                                out_msg: dict[str, Any] = {
+                                    "type": "http_resp",
+                                    "id": req_id,
+                                    "status": resp.status_code,
+                                    "headers": resp_headers,
+                                    "body_b64": base64.b64encode(payload_bytes).decode("ascii") if payload_bytes else "",
+                                    "local_ms": local_ms,
+                                }
+                                if body_gz:
+                                    out_msg["body_gz"] = True
+                                await _send_json(out_msg)
                         except Exception as exc:
                             err_body = json.dumps(
                                 {"detail": f"本机 Swarmunity UI ({local_base}) 不可达：{exc}"},
                                 ensure_ascii=False,
                             ).encode("utf-8")
-                            await _send_json(
-                                {
-                                    "type": "http_resp",
-                                    "id": req_id,
-                                    "status": 503,
-                                    "headers": {"content-type": "application/json"},
-                                    "body_b64": base64.b64encode(err_body).decode("ascii"),
-                                }
-                            )
+                            if relay_supports_bin:
+                                await _send_bytes(
+                                    pack_binary_frame(
+                                        {
+                                            "type": "http_resp_bin",
+                                            "id": req_id,
+                                            "status": 503,
+                                            "headers": {"content-type": "application/json"},
+                                            "local_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                                        },
+                                        err_body,
+                                    )
+                                )
+                            else:
+                                await _send_json(
+                                    {
+                                        "type": "http_resp",
+                                        "id": req_id,
+                                        "status": 503,
+                                        "headers": {"content-type": "application/json"},
+                                        "body_b64": base64.b64encode(err_body).decode("ascii"),
+                                    }
+                                )
 
                     async def _pump_sse(stream_id: str, query: str = "") -> None:
                         try:
@@ -291,9 +415,22 @@ async def run_bridge_forever(
                         elif mtype == "pong":
                             continue
                         elif mtype == "http_req":
-                            t = asyncio.create_task(_handle_http_req(msg))
-                            req_tasks.add(t)
-                            t.add_done_callback(req_tasks.discard)
+                            if bool(msg.get("stream")) and relay_supports_stream_bin:
+                                rid = str(msg.get("id") or "")
+                                t = asyncio.create_task(_handle_http_stream_req(msg))
+                                if rid:
+                                    stream_tasks[rid] = t
+                                req_tasks.add(t)
+                                t.add_done_callback(req_tasks.discard)
+                            else:
+                                t = asyncio.create_task(_handle_http_req(msg))
+                                req_tasks.add(t)
+                                t.add_done_callback(req_tasks.discard)
+                        elif mtype == "http_stream_cancel":
+                            rid = str(msg.get("id") or "")
+                            st = stream_tasks.pop(rid, None)
+                            if st:
+                                st.cancel()
                         elif mtype == "a2a_deliver":
                             t = asyncio.create_task(_handle_a2a_deliver(msg))
                             req_tasks.add(t)
@@ -316,6 +453,9 @@ async def run_bridge_forever(
                 for t in list(sse_tasks.values()):
                     t.cancel()
                 sse_tasks.clear()
+                for t in list(stream_tasks.values()):
+                    t.cancel()
+                stream_tasks.clear()
                 for t in list(req_tasks):
                     t.cancel()
                 req_tasks.clear()

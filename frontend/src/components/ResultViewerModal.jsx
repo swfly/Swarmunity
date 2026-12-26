@@ -35,18 +35,20 @@ function fmtNum(v) {
   return n.toFixed(4);
 }
 
-export function mediaRenderUrl(path, { ev = 0, tm = "aces", maxDim = 1600, fmt = "webp" } = {}) {
+export function mediaRenderUrl(path, { ev = 0, tm = "aces", maxDim = 1440, fmt = "webp", quality = 82, v = "" } = {}) {
   const qs = new URLSearchParams({
     path: String(path || ""),
     ev: String(ev),
     tm: String(tm),
     max_dim: String(maxDim),
     fmt: String(fmt),
+    quality: String(quality),
   });
+  if (v) qs.set("v", String(v));
   return appUrl(`/api/media/render?${qs.toString()}`);
 }
 
-export function mediaDiffUrl(pathA, pathB, { ev = 0, gain = 4, mode = "abs", maxDim = 1600, fmt = "webp" } = {}) {
+export function mediaDiffUrl(pathA, pathB, { ev = 0, gain = 4, mode = "abs", maxDim = 1440, fmt = "webp" } = {}) {
   const qs = new URLSearchParams({
     path_a: String(pathA || ""),
     path_b: String(pathB || ""),
@@ -59,8 +61,14 @@ export function mediaDiffUrl(pathA, pathB, { ev = 0, gain = 4, mode = "abs", max
   return appUrl(`/api/media/diff?${qs.toString()}`);
 }
 
-export function mediaRawUrl(path) {
-  return appUrl(`/api/media/raw?path=${encodeURIComponent(String(path || ""))}`);
+export function mediaRawUrl(path, opts = {}) {
+  const qs = new URLSearchParams({ path: String(path || "") });
+  if (opts && opts.preview) {
+    qs.set("preview", "1");
+    if (opts.maxHeight) qs.set("max_height", String(opts.maxHeight));
+  }
+  if (opts && opts.v) qs.set("v", String(opts.v));
+  return appUrl(`/api/media/raw?${qs.toString()}`);
 }
 
 export function mediaDownloadUrl(path) {
@@ -90,7 +98,7 @@ function teardownVideoElement(el) {
   } catch (_) {}
 }
 
-function SafeVideoPlayer({ src, videoRef }) {
+function SafeVideoPlayer({ src, videoRef, onReady }) {
   useEffect(() => {
     const el = videoRef.current;
     return () => {
@@ -110,6 +118,9 @@ function SafeVideoPlayer({ src, videoRef }) {
         preload="metadata"
         disablePictureInPicture
         className="rv-video"
+        onCanPlay={onReady}
+        onLoadedData={onReady}
+        onError={onReady}
       />
     </div>
   );
@@ -134,6 +145,8 @@ export function ResultViewerModal({
   const [tm, setTm] = useState("aces");
   const [pixelMode, setPixelMode] = useState(false);
   const [showLdrControls, setShowLdrControls] = useState(false);
+  const [videoPreviewMode, setVideoPreviewMode] = useState(false);
+  const [videoBuffering, setVideoBuffering] = useState(false);
 
   // Zoom & pan
   const [zoom, setZoom] = useState(1);
@@ -252,6 +265,18 @@ export function ResultViewerModal({
       const data = await api(`/api/media/inspect?path=${encodeURIComponent(targetPath)}`);
       if (seq !== loadSeqRef.current) return;
       setInfo(data);
+      if (data.kind === "video") {
+        const shouldPreferPreview = Boolean(
+          remoteMode &&
+            data.video_preview_available &&
+            (Number(data.size || 0) > 4 * 1024 * 1024 || data.moov_at_head === false)
+        );
+        setVideoPreviewMode(shouldPreferPreview);
+        setVideoBuffering(shouldPreferPreview);
+      } else {
+        setVideoPreviewMode(false);
+        setVideoBuffering(false);
+      }
       if (data.kind === "text") {
         const res = await fetch(mediaRawUrl(data.path));
         if (seq !== loadSeqRef.current) return;
@@ -268,7 +293,7 @@ export function ResultViewerModal({
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, []);
+  }, [remoteMode]);
 
   useEffect(() => {
     if (viewer?.open && curPath) {
@@ -416,9 +441,10 @@ export function ResultViewerModal({
 
   if (!viewer?.open) return null;
 
-  const maxDim = pixelMode ? 0 : 1600;
+  const maxDim = pixelMode ? 0 : 1440;
   const imgFmt = pixelMode ? "png" : "webp";
   const effTm = isHdr || showLdrControls || tm !== "aces" ? tm : "none";
+  const fileVer = info?.mtime ? `${Math.round(Number(info.mtime) * 1000)}_${Number(info.size || 0)}` : "";
 
   const openSibling = (p) => {
     setCurPath(p);
@@ -546,10 +572,14 @@ export function ResultViewerModal({
   };
 
   const singleImgUrl = isImageLike
-    ? mediaRenderUrl(info.path, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt })
+    ? mediaRenderUrl(info.path, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: 82, v: fileVer })
     : "";
-  const urlA = compareMode && pathA ? mediaRenderUrl(pathA, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt }) : "";
-  const urlB = compareMode && pathB ? mediaRenderUrl(pathB, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt }) : "";
+  const videoSrc =
+    kind === "video" && info?.path
+      ? mediaRawUrl(info.path, { preview: Boolean(videoPreviewMode && info.video_preview_available), v: fileVer })
+      : "";
+  const urlA = compareMode && pathA ? mediaRenderUrl(pathA, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: 82 }) : "";
+  const urlB = compareMode && pathB ? mediaRenderUrl(pathB, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: 82 }) : "";
   const urlDiff =
     compareMode && compareSub === "diff" && pathA && pathB
       ? mediaDiffUrl(pathA, pathB, { ev: evApplied, gain: diffGain, mode: diffMode, maxDim, fmt: imgFmt })
@@ -631,6 +661,20 @@ export function ResultViewerModal({
                 </button>
               </>
             )}
+            {isImageLike && !compareMode && (
+              <button
+                type="button"
+                className={`btn btn-xs ${pixelMode ? "btn-primary" : "btn-ghost"}`}
+                onClick={() => setPixelMode((v) => !v)}
+                title={
+                  pixelMode
+                    ? tr("当前已显示原图 1:1 像素，点击切回轻量 WebP 预览", "Viewing 1:1 original — click for fast WebP preview")
+                    : tr("当前为轻量 WebP 预览（省流秒开），点击切换原图 1:1 无损查看", "Viewing fast WebP preview — click for 1:1 original")
+                }
+              >
+                {pixelMode ? tr("✓ 原图 1:1", "✓ Original 1:1") : tr("原图 1:1", "Original 1:1")}
+              </button>
+            )}
             {isImageLike && !compareMode && imageSiblings.length >= 2 && (
               <button type="button" className="btn btn-xs btn-accent" onClick={enterCompare}>
                 {tr("⇄ 对比", "⇄ Compare")}
@@ -673,9 +717,28 @@ export function ResultViewerModal({
                 {tr("↗ 新标签", "↗ New Tab")}
               </a>
             )}
+            {kind === "video" && info?.path && info?.video_preview_available && (
+              <button
+                type="button"
+                className={`btn btn-xs ${videoPreviewMode ? "btn-primary" : "btn-ghost"}`}
+                onClick={() => {
+                  teardownVideoElement(videoRef.current);
+                  const next = !videoPreviewMode;
+                  setVideoPreviewMode(next);
+                  setVideoBuffering(next);
+                }}
+                title={
+                  videoPreviewMode
+                    ? tr("当前为 720p faststart 轻量预览流，点击切换原片播放", "Playing lightweight 720p faststart preview — click for original")
+                    : tr("当前为原片播放，点击切换 720p faststart 轻量预览以加速外网加载", "Playing original video — click for faststart preview")
+                }
+              >
+                {videoPreviewMode ? tr("⚡ 轻量预览", "⚡ Fast Preview") : tr("🎬 原片播放", "🎬 Original")}
+              </button>
+            )}
             {kind === "video" && info?.path && (
               <a
-                href={mediaRawUrl(info.path)}
+                href={videoSrc || mediaRawUrl(info.path)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn btn-xs btn-ghost"
@@ -942,7 +1005,7 @@ export function ResultViewerModal({
                   onClick={() => setPixelMode((v) => !v)}
                   title={tr("原图无损像素放大（查噪点/firefly）", "Lossless 1:1 pixel zoom (inspect noise / fireflies)")}
                 >
-                  {tr("1:1 像素", "1:1 Pixels")}
+                  {pixelMode ? tr("✓ 原图 1:1", "✓ 1:1 Orig") : tr("原图 1:1", "1:1 Orig")}
                 </button>
                 {kind === "image" && (
                   <button
@@ -1051,7 +1114,30 @@ export function ResultViewerModal({
               sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
             />
           ) : kind === "video" ? (
-            <SafeVideoPlayer src={mediaRawUrl(info.path)} videoRef={videoRef} />
+            <div style={{ position: "relative", width: "100%", height: "100%", display: "flex", flexDirection: "column" }}>
+              {videoBuffering && videoPreviewMode && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: 10,
+                    left: "50%",
+                    transform: "translateX(-50%)",
+                    zIndex: 5,
+                    padding: "4px 12px",
+                    borderRadius: 999,
+                    background: "rgba(15, 20, 32, 0.85)",
+                    color: "#fbbf24",
+                    fontSize: 12,
+                    pointerEvents: "none",
+                  }}
+                >
+                  {tr("⚡ 正在准备轻量 faststart 预览流（首次需数秒，后续秒开）…", "⚡ Preparing faststart preview stream…")}
+                </div>
+              )}
+              <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
+                <SafeVideoPlayer key={videoSrc} src={videoSrc} videoRef={videoRef} onReady={() => setVideoBuffering(false)} />
+              </div>
+            </div>
           ) : kind === "svg" ? (
             <div className="rv-image-stage">
               <img src={mediaRawUrl(info.path)} alt={info.name} className="rv-stage-img" />

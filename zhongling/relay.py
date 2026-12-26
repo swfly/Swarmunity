@@ -41,6 +41,12 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .http_compress import SafeGZipMiddleware
+from .tunnel_proto import (
+    NodeMediaLRUCache,
+    TUNNEL_CAPABILITIES,
+    format_server_timing,
+    unpack_binary_frame,
+)
 from .a2a_proto import (
     ATTACHMENT_TTL_SEC,
     MAX_ATTACHMENT_BYTES,
@@ -122,10 +128,14 @@ class _NodeTunnel:
     node_id: str
     ws: WebSocket
     hostname: str = ""
+    capabilities: set[str] = field(default_factory=set)
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_http: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    pending_streams: dict[str, tuple[asyncio.Future[dict[str, Any]], asyncio.Queue[bytes | None]]] = field(
+        default_factory=dict
+    )
     sse_queues: dict[str, asyncio.Queue[str | None]] = field(default_factory=dict)
 
     async def send_json(self, payload: dict[str, Any]) -> None:
@@ -137,6 +147,14 @@ class _NodeTunnel:
             if not fut.done():
                 fut.set_exception(RuntimeError(reason))
         self.pending_http.clear()
+        for start_fut, chunk_q in list(self.pending_streams.values()):
+            if not start_fut.done():
+                start_fut.set_exception(RuntimeError(reason))
+            try:
+                chunk_q.put_nowait(None)
+            except Exception:
+                pass
+        self.pending_streams.clear()
         for q in list(self.sse_queues.values()):
             try:
                 q.put_nowait(None)
@@ -170,6 +188,14 @@ class _RelayState:
         # Short-TTL SWR cache for each node's `index.html` to eliminate a full WSS RTT on page open
         self.index_cache: dict[str, tuple[str, bytes, float]] = {}
         self.index_refreshing: set[str] = set()
+        # Per-node private short-term LRU cache for authenticated read-only media previews & Range slices
+        _media_mb = int(os.environ.get("ZHONGLING_RELAY_MEDIA_CACHE_MB", "256") or "256")
+        _media_ttl = float(os.environ.get("ZHONGLING_RELAY_MEDIA_CACHE_TTL_SEC", "600") or "600")
+        self.media_cache: NodeMediaLRUCache = NodeMediaLRUCache(
+            max_bytes=max(0, _media_mb) * 1024 * 1024,
+            max_entry_bytes=8 * 1024 * 1024,
+            ttl_sec=_media_ttl,
+        )
         # SAP/1 A2A post-office state (routing policy + persistent offline mailbox)
         self.a2a_policy: str = "open"
         self.a2a_allowlist: set[tuple[str, str]] = set()
@@ -3258,7 +3284,9 @@ async def tunnel_websocket(ws: WebSocket):
             except Exception:
                 pass
 
-        tunnel = _NodeTunnel(node_id=node_id, ws=ws, hostname=hostname)
+        raw_caps = first.get("capabilities")
+        bridge_caps = {str(x) for x in raw_caps if isinstance(x, str)} if isinstance(raw_caps, list) else set()
+        tunnel = _NodeTunnel(node_id=node_id, ws=ws, hostname=hostname, capabilities=bridge_caps)
         relay_state.tunnels[node_id] = tunnel
         relay_state.clear_node_dist_cache(node_id)
         relay_state.mesh.notify_dirty()
@@ -3267,7 +3295,7 @@ async def tunnel_websocket(ws: WebSocket):
                 "type": "auth_ok",
                 "node_id": node_id,
                 "server_version": __version__,
-                "capabilities": ["http_resp_gz", "sse_chunk_gz"],
+                "capabilities": list(TUNNEL_CAPABILITIES),
             }
         )
 
@@ -3285,10 +3313,36 @@ async def tunnel_websocket(ws: WebSocket):
 
         ping_task = asyncio.create_task(_heartbeat())
 
-        # Step 2: Receive responses & SSE chunks from home PC bridge
+        # Step 2: Receive responses (JSON text OR zero-base64 Binary Frames) & SSE chunks from home PC bridge
         while True:
-            raw = await ws.receive_text()
+            event = await ws.receive()
+            etype = event.get("type")
+            if etype == "websocket.disconnect":
+                break
             tunnel.last_seen = time.time()
+
+            raw_bytes = event.get("bytes")
+            if raw_bytes is not None:
+                try:
+                    hdr, payload = unpack_binary_frame(raw_bytes)
+                except Exception:
+                    continue
+                btype = hdr.get("type")
+                req_id = str(hdr.get("id") or "")
+                if btype == "http_resp_bin":
+                    fut = tunnel.pending_http.pop(req_id, None)
+                    if fut and not fut.done():
+                        fut.set_result({**hdr, "body_bytes": payload, "_proto": "bin"})
+                elif btype == "http_stream_chunk":
+                    st_pair = tunnel.pending_streams.get(req_id)
+                    if st_pair is not None and payload:
+                        _, chunk_q = st_pair
+                        await chunk_q.put(payload)
+                continue
+
+            raw = event.get("text")
+            if raw is None:
+                continue
             msg = json.loads(raw)
             mtype = msg.get("type")
 
@@ -3307,6 +3361,23 @@ async def tunnel_websocket(ws: WebSocket):
                 fut = tunnel.pending_http.pop(req_id, None)
                 if fut and not fut.done():
                     fut.set_result(msg)
+                continue
+            if mtype == "http_stream_start":
+                req_id = str(msg.get("id") or "")
+                st_pair = tunnel.pending_streams.get(req_id)
+                if st_pair is not None:
+                    start_fut, _ = st_pair
+                    if not start_fut.done():
+                        start_fut.set_result(msg)
+                continue
+            if mtype == "http_stream_end":
+                req_id = str(msg.get("id") or "")
+                st_pair = tunnel.pending_streams.get(req_id)
+                if st_pair is not None:
+                    start_fut, chunk_q = st_pair
+                    if not start_fut.done():
+                        start_fut.set_exception(RuntimeError(str(msg.get("error") or "流式响应异常结束")))
+                    await chunk_q.put(None)
                 continue
             if mtype == "sse_chunk":
                 sid = str(msg.get("id") or "")
@@ -3373,6 +3444,7 @@ async def _forward_http_via_tunnel(
     fut: asyncio.Future[dict[str, Any]] = loop.create_future()
     tunnel.pending_http[req_id] = fut
 
+    t0 = time.perf_counter()
     try:
         await tunnel.send_json(
             {
@@ -3395,16 +3467,153 @@ async def _forward_http_via_tunnel(
         tunnel.pending_http.pop(req_id, None)
         raise HTTPException(status_code=502, detail=f"中转请求失败：{exc}") from exc
 
+    tunnel_ms = (time.perf_counter() - t0) * 1000.0
     status = int(resp_msg.get("status") or 502)
-    resp_headers = resp_msg.get("headers") or {}
-    raw_b64 = resp_msg.get("body_b64") or ""
-    resp_body = base64.b64decode(raw_b64) if raw_b64 else b""
+    resp_headers = dict(resp_msg.get("headers") or {})
+    if "body_bytes" in resp_msg and isinstance(resp_msg.get("body_bytes"), (bytes, bytearray)):
+        resp_body = bytes(resp_msg["body_bytes"])
+        proto_tag = "bin"
+    else:
+        raw_b64 = resp_msg.get("body_b64") or ""
+        resp_body = base64.b64decode(raw_b64) if raw_b64 else b""
+        proto_tag = "json"
     if resp_body and resp_msg.get("body_gz"):
         try:
             resp_body = gzip.decompress(resp_body)
+            proto_tag = f"{proto_tag}-gz"
         except Exception:
             pass
+    timing_metrics: list[tuple[str, float | None, str]] = []
+    if resp_msg.get("local_ms") is not None:
+        try:
+            timing_metrics.append(("local", float(resp_msg["local_ms"]), "3721"))
+        except (TypeError, ValueError):
+            pass
+    timing_metrics.append(("tunnel", tunnel_ms, proto_tag))
+    existing_st = resp_headers.get("server-timing")
+    st_str = format_server_timing(timing_metrics)
+    resp_headers["server-timing"] = f"{existing_st}, {st_str}" if existing_st else st_str
     return status, resp_headers, resp_body
+
+
+async def _forward_http_stream_via_tunnel(
+    node_id: str,
+    method: str,
+    path: str,
+    query: str = "",
+    headers: dict[str, str] | None = None,
+    *,
+    request: Request | None = None,
+    cache_key: tuple[str, str, str, str] | None = None,
+    start_timeout: float = 45.0,
+    chunk_timeout: float = 60.0,
+) -> tuple[int, dict[str, str], Any]:
+    """Stream a response chunk-by-chunk over WebSocket Binary Frames (zero base64, instant TTFB)."""
+    tunnel = relay_state.tunnels.get(node_id)
+    if tunnel is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"主机「{node_id}」当前未在线，请确认对应电脑的 Swarmunity 桥接（start-bridge.bat 或 run.py）已启动",
+        )
+
+    req_id = uuid.uuid4().hex[:12]
+    loop = asyncio.get_running_loop()
+    start_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+    chunk_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+    tunnel.pending_streams[req_id] = (start_fut, chunk_q)
+    t0 = time.perf_counter()
+
+    try:
+        await tunnel.send_json(
+            {
+                "type": "http_req",
+                "id": req_id,
+                "method": method,
+                "path": path,
+                "query": query,
+                "headers": headers or {},
+                "body_b64": "",
+                "stream": True,
+            }
+        )
+        start_msg = await asyncio.wait_for(start_fut, timeout=start_timeout)
+    except asyncio.TimeoutError:
+        tunnel.pending_streams.pop(req_id, None)
+        try:
+            await tunnel.send_json({"type": "http_stream_cancel", "id": req_id})
+        except Exception:
+            pass
+        raise HTTPException(status_code=504, detail="等待家里主机流式响应超时")
+    except HTTPException:
+        tunnel.pending_streams.pop(req_id, None)
+        raise
+    except Exception as exc:
+        tunnel.pending_streams.pop(req_id, None)
+        raise HTTPException(status_code=502, detail=f"中转流式请求失败：{exc}") from exc
+
+    ttfb_ms = (time.perf_counter() - t0) * 1000.0
+    status = int(start_msg.get("status") or 502)
+    resp_headers = dict(start_msg.get("headers") or {})
+    timing_metrics: list[tuple[str, float | None, str]] = []
+    if start_msg.get("local_ms") is not None:
+        try:
+            timing_metrics.append(("local", float(start_msg["local_ms"]), "3721"))
+        except (TypeError, ValueError):
+            pass
+    timing_metrics.append(("tunnel_ttfb", ttfb_ms, "bin-stream"))
+    existing_st = resp_headers.get("server-timing")
+    st_str = format_server_timing(timing_metrics)
+    resp_headers["server-timing"] = f"{existing_st}, {st_str}" if existing_st else st_str
+
+    max_cache_entry = relay_state.media_cache.max_entry_bytes
+    try:
+        declared_len = int(resp_headers.get("content-length") or 0)
+    except (TypeError, ValueError):
+        declared_len = 0
+    should_capture = (
+        cache_key is not None
+        and status in (200, 206)
+        and relay_state.media_cache.max_bytes > 0
+        and (declared_len == 0 or declared_len <= max_cache_entry)
+    )
+
+    async def _stream_iter():
+        captured = bytearray() if should_capture else None
+        completed = False
+        cancelled = False
+        try:
+            while True:
+                if request is not None and await request.is_disconnected():
+                    cancelled = True
+                    break
+                try:
+                    chunk = await asyncio.wait_for(chunk_q.get(), timeout=chunk_timeout)
+                except asyncio.TimeoutError:
+                    cancelled = True
+                    break
+                if chunk is None:
+                    completed = True
+                    break
+                if captured is not None:
+                    if len(captured) + len(chunk) <= max_cache_entry:
+                        captured.extend(chunk)
+                    else:
+                        captured = None
+                yield chunk
+        finally:
+            tunnel.pending_streams.pop(req_id, None)
+            if cancelled or not completed:
+                try:
+                    await tunnel.send_json({"type": "http_stream_cancel", "id": req_id})
+                except Exception:
+                    pass
+            elif completed and captured is not None and len(captured) > 0 and cache_key is not None:
+                c_nid, c_path, c_query, c_range = cache_key
+                relay_state.media_cache.put(
+                    c_nid, c_path, c_query, c_range, status, resp_headers, bytes(captured)
+                )
+
+    return status, resp_headers, _stream_iter()
 
 
 @app.get("/api/health")
@@ -3528,20 +3737,115 @@ async def relayed_sse(request: Request):
     )
 
 
-RELAY_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024  # Files > 16MB stream via 2MB Range chunks over WSS
+RELAY_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024  # Legacy bridge fallback (>16MB Range chunks)
 RELAY_STREAM_CHUNK_BYTES = 2 * 1024 * 1024
+
+_RELAY_PASSTHROUGH_HEADERS = (
+    "content-type",
+    "content-disposition",
+    "accept-ranges",
+    "content-range",
+    "cache-control",
+    "etag",
+    "last-modified",
+    "server-timing",
+    "x-swarmunity-preview",
+    "x-swarmunity-media-cache",
+)
+
+
+def _is_cacheable_media_request(method: str, path: str, query: str) -> bool:
+    if method not in ("GET", "HEAD"):
+        return False
+    if not path.startswith(("media/render", "media/diff", "media/raw")):
+        return False
+    q_low = (query or "").lower()
+    if "download=1" in q_low or "download=true" in q_low:
+        return False
+    return True
 
 
 @app.api_route("/api/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
 async def relay_api_proxy(request: Request, path: str):
     nid = _require_authed_node(request)
+    t_req0 = time.perf_counter()
     body = await request.body() if request.method not in ("GET", "HEAD") else b""
     fwd_headers: dict[str, str] = {}
     for hname in ("content-type", "range", "if-range", "if-none-match", "if-modified-since"):
         if hname in request.headers:
             fwd_headers[hname] = request.headers[hname]
 
-    # Transparent Range-chunked streaming for large files (e.g. >16MB PDFs opened in <iframe> without Range header)
+    req_path = request.url.path
+    req_query = request.url.query
+    range_hdr = fwd_headers.get("range", "")
+    cacheable = _is_cacheable_media_request(request.method, path, req_query)
+
+    # 1) Strictly per-node private short-term LRU cache for read-only media previews & Range slices
+    if cacheable:
+        hit = relay_state.media_cache.get(nid, req_path, req_query, range_hdr)
+        if hit is not None:
+            c_status, c_headers, c_body, c_etag = hit
+            relay_ms = (time.perf_counter() - t_req0) * 1000.0
+            inm = (fwd_headers.get("if-none-match") or "").strip()
+            if inm and c_etag and inm == c_etag:
+                return Response(
+                    status_code=304,
+                    headers={
+                        "ETag": c_etag,
+                        "Cache-Control": c_headers.get("cache-control") or "private, max-age=300",
+                        "Server-Timing": format_server_timing([("cache", relay_ms, "hit-304")]),
+                        "X-Swarmunity-Media-Cache": "hit",
+                    },
+                )
+            out_h: dict[str, str] = {}
+            for hname in _RELAY_PASSTHROUGH_HEADERS:
+                if hname in c_headers:
+                    out_h[hname] = c_headers[hname]
+            out_h["content-length"] = str(len(c_body))
+            out_h["server-timing"] = format_server_timing([("cache", relay_ms, "hit")])
+            out_h["x-swarmunity-media-cache"] = "hit"
+            return Response(
+                content=b"" if request.method == "HEAD" else c_body,
+                status_code=c_status,
+                headers=out_h,
+            )
+
+    tunnel = relay_state.tunnels.get(nid)
+    bridge_supports_stream = bool(tunnel and "http_stream_bin" in tunnel.capabilities)
+
+    # 2) Preferred fast path: WebSocket Binary Frame incremental streaming (zero base64, low TTFB)
+    if (
+        bridge_supports_stream
+        and request.method == "GET"
+        and path.startswith(("media/raw", "media/render", "media/diff", "media/site/", "uploads/"))
+    ):
+        ckey = (nid, req_path, req_query, range_hdr) if cacheable else None
+        s_status, s_headers, s_iter = await _forward_http_stream_via_tunnel(
+            node_id=nid,
+            method="GET",
+            path=req_path,
+            query=req_query,
+            headers=fwd_headers,
+            request=request,
+            cache_key=ckey,
+        )
+        out_headers: dict[str, str] = {"X-Accel-Buffering": "no"}
+        for hname in _RELAY_PASSTHROUGH_HEADERS:
+            if hname in s_headers:
+                out_headers[hname] = s_headers[hname]
+        if "content-length" in s_headers:
+            out_headers["content-length"] = s_headers["content-length"]
+        if cacheable and "x-swarmunity-media-cache" not in out_headers:
+            out_headers["x-swarmunity-media-cache"] = "miss"
+        media_type = out_headers.pop("content-type", None) or "application/octet-stream"
+        return StreamingResponse(
+            s_iter,
+            status_code=s_status,
+            media_type=media_type,
+            headers=out_headers,
+        )
+
+    # 3) Legacy bridge fallback: Range-chunked streaming for >16MB files without Range header
     if (
         request.method == "GET"
         and "range" not in fwd_headers
@@ -3551,8 +3855,8 @@ async def relay_api_proxy(request: Request, path: str):
             h_status, h_headers, _ = await _forward_http_via_tunnel(
                 node_id=nid,
                 method="HEAD",
-                path=request.url.path,
-                query=request.url.query,
+                path=req_path,
+                query=req_query,
                 headers={},
                 body=b"",
                 timeout=20.0,
@@ -3572,8 +3876,6 @@ async def relay_api_proxy(request: Request, path: str):
             }
             if h_headers.get("content-disposition"):
                 stream_headers["Content-Disposition"] = h_headers["content-disposition"]
-            req_path = request.url.path
-            req_query = request.url.query
 
             async def _range_chunk_stream():
                 offset = 0
@@ -3605,24 +3907,21 @@ async def relay_api_proxy(request: Request, path: str):
     status, resp_headers, resp_body = await _forward_http_via_tunnel(
         node_id=nid,
         method=request.method,
-        path=request.url.path,
-        query=request.url.query,
+        path=req_path,
+        query=req_query,
         headers=fwd_headers,
         body=body,
         timeout=180.0,
     )
-    out_headers: dict[str, str] = {}
-    for hname in (
-        "content-type",
-        "content-disposition",
-        "accept-ranges",
-        "content-range",
-        "cache-control",
-        "etag",
-        "last-modified",
-    ):
+    if cacheable and request.method == "GET" and status in (200, 206) and resp_body:
+        relay_state.media_cache.put(nid, req_path, req_query, range_hdr, status, resp_headers, resp_body)
+
+    out_headers = {}
+    for hname in _RELAY_PASSTHROUGH_HEADERS:
         if hname in resp_headers:
             out_headers[hname] = resp_headers[hname]
+    if cacheable and "x-swarmunity-media-cache" not in out_headers:
+        out_headers["x-swarmunity-media-cache"] = "miss"
     if request.method == "HEAD" and "content-length" in resp_headers:
         out_headers["content-length"] = resp_headers["content-length"]
     return Response(content=b"" if request.method == "HEAD" else resp_body, status_code=status, headers=out_headers)

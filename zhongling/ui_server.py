@@ -54,7 +54,9 @@ from .handoff import HandoffManager
 from .http_compress import SafeGZipMiddleware
 from .media_viewer import (
     RangeNotSatisfiableError,
+    classify_path,
     compute_diff_stats,
+    get_or_build_video_preview,
     inspect_media,
     list_directory_media,
     parse_media_path,
@@ -62,6 +64,7 @@ from .media_viewer import (
     read_raw_media_range,
     render_diff_image,
     render_media_image,
+    render_media_image_cached,
     resolve_site_asset,
 )
 from .models import ChatMessage, DashboardSnapshot, ManagedRecord, ManagedWorkSnapshot
@@ -2405,15 +2408,30 @@ async def api_media_list(path: str):
 
 @app.get("/api/media/render")
 async def api_media_render(
+    request: Request,
     path: str,
     ev: float = 0.0,
     tm: str = "aces",
-    max_dim: int = 1600,
+    max_dim: int = 1440,
     fmt: str = "webp",
+    quality: int = 82,
 ):
+    t0 = time.perf_counter()
     try:
-        data, mime = await asyncio.to_thread(render_media_image, path, ev, tm, max_dim, fmt)
-        return Response(content=data, media_type=mime, headers={"Cache-Control": "private, max-age=15"})
+        data, mime, etag, cache_hit = await asyncio.to_thread(
+            render_media_image_cached, path, ev, tm, max_dim, fmt, quality
+        )
+        dur_ms = (time.perf_counter() - t0) * 1000.0
+        inm = (request.headers.get("if-none-match") or "").strip()
+        base_hdrs = {
+            "Cache-Control": "private, max-age=300",
+            "ETag": etag,
+            "X-Swarmunity-Media-Cache": "hit" if cache_hit else "miss",
+            "Server-Timing": f'render;dur={dur_ms:.1f};desc="{"hit" if cache_hit else "encode"}"',
+        }
+        if inm and inm == etag:
+            return Response(status_code=304, headers=base_hdrs)
+        return Response(content=data, media_type=mime, headers=base_hdrs)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -2464,24 +2482,48 @@ def _attachment_disposition(filename: str) -> str:
 
 
 @app.api_route("/api/media/raw", methods=["GET", "HEAD"])
-async def api_media_raw(request: Request, path: str, download: bool = False):
+async def api_media_raw(
+    request: Request,
+    path: str,
+    download: bool = False,
+    preview: bool = False,
+    max_height: int = 720,
+):
+    t0 = time.perf_counter()
     try:
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
+        orig_p = await asyncio.to_thread(parse_media_path, path)
+        serve_path = str(orig_p)
+        preview_tag = ""
+        if preview and not download and orig_p.is_file() and classify_path(orig_p) == "video":
+            pv_path, preview_tag = await asyncio.to_thread(get_or_build_video_preview, str(orig_p), max_height)
+            serve_path = str(pv_path)
+
         if not range_hdr and not head_only:
-            p = await asyncio.to_thread(parse_media_path, path)
-            if p.is_file() and p.stat().st_size > 16 * 1024 * 1024:
-                resp_headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=60"}
+            sp = Path(serve_path)
+            if sp.is_file() and sp.stat().st_size > 16 * 1024 * 1024:
+                resp_headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=300"}
                 if download:
-                    resp_headers["Content-Disposition"] = _attachment_disposition(p.name)
-                return FileResponse(str(p), headers=resp_headers)
+                    resp_headers["Content-Disposition"] = _attachment_disposition(orig_p.name)
+                if preview_tag:
+                    resp_headers["X-Swarmunity-Preview"] = preview_tag
+                    resp_headers["Server-Timing"] = f'video_preview;dur={(time.perf_counter() - t0) * 1000.0:.1f};desc="{preview_tag}"'
+                return FileResponse(str(sp), headers=resp_headers)
+
         status_code, data, mime, headers = await asyncio.to_thread(
-            read_raw_media_range, path, range_hdr, head_only
+            read_raw_media_range, serve_path, range_hdr, head_only
         )
+        headers = dict(headers)
+        if preview_tag:
+            headers["X-Swarmunity-Preview"] = preview_tag
+            headers["Server-Timing"] = f'video_preview;dur={(time.perf_counter() - t0) * 1000.0:.1f};desc="{preview_tag}"'
         if download:
-            p = await asyncio.to_thread(parse_media_path, path)
-            headers = dict(headers)
-            headers["Content-Disposition"] = _attachment_disposition(p.name)
+            headers["Content-Disposition"] = _attachment_disposition(orig_p.name)
+        inm = (request.headers.get("if-none-match") or "").strip()
+        etag = headers.get("ETag") or ""
+        if not range_hdr and not download and inm and etag and inm == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": headers.get("Cache-Control", "private, max-age=300")})
         return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
     except RangeNotSatisfiableError as exc:
         return Response(

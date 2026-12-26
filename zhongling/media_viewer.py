@@ -12,10 +12,14 @@ authenticated Zhongling Web UI / reverse tunnel:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import mimetypes
 import os
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -24,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
-from .config import sniff_image_mime
+from .config import DATA_DIR, sniff_image_mime
 from .uploads import FILE_EXT_MIME
 
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
@@ -68,10 +72,239 @@ _HDR_CACHE_LOCK = threading.Lock()
 _HDR_CACHE: OrderedDict[tuple[str, int, int], tuple[np.ndarray, dict[str, Any]]] = OrderedDict()
 _HDR_CACHE_MAX = 8
 
+# LRU cache of encoded WebP/PNG preview bytes: bounded at 64MB in memory
+_RENDER_CACHE_LOCK = threading.Lock()
+_RENDER_CACHE: OrderedDict[tuple[Any, ...], tuple[bytes, str, str]] = OrderedDict()
+_RENDER_CACHE_BYTES = 0
+_RENDER_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_RENDER_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024
+
+# Video lightweight faststart preview disk LRU cache (strictly read-only to originals)
+_VIDEO_CACHE_DIR = DATA_DIR / "media_preview_cache" / "video"
+_VIDEO_CACHE_MAX_BYTES = int(os.environ.get("ZHONGLING_VIDEO_PREVIEW_CACHE_MB", "512") or "512") * 1024 * 1024
+_VIDEO_BUILD_LOCK_GUARD = threading.Lock()
+_VIDEO_BUILD_LOCKS: dict[str, threading.Lock] = {}
+_FFMPEG_CAPS_LOCK = threading.Lock()
+_FFMPEG_CAPS: dict[str, Any] | None = None
+
 # Scoped read-only directory tokens for relative HTML report serving
 _SITE_LOCK = threading.Lock()
 _SITE_TOKENS: OrderedDict[str, Path] = OrderedDict()
 _SITE_MAX = 64
+
+
+def _no_window_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def _make_weak_etag(*parts: Any) -> str:
+    h = hashlib.sha1("|".join(str(x) for x in parts).encode("utf-8")).hexdigest()[:16]
+    return f'W/"{h}"'
+
+
+def detect_ffmpeg_capabilities(force: bool = False) -> dict[str, Any]:
+    """Detect local ffmpeg binary & H.264 encoders (prefers h264_nvenc, falls back to libx264)."""
+    global _FFMPEG_CAPS
+    with _FFMPEG_CAPS_LOCK:
+        if _FFMPEG_CAPS is not None and not force:
+            return dict(_FFMPEG_CAPS)
+
+    ffmpeg_bin = shutil.which("ffmpeg") or ""
+    if not ffmpeg_bin:
+        for cand in (r"G:\ffmpeg\bin\ffmpeg.exe", r"C:\ffmpeg\bin\ffmpeg.exe", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+            if Path(cand).is_file():
+                ffmpeg_bin = cand
+                break
+
+    has_nvenc = False
+    has_x264 = False
+    if ffmpeg_bin:
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-encoders"],
+                capture_output=True,
+                timeout=5.0,
+                **_no_window_kwargs(),
+            )
+            out = proc.stdout.decode("utf-8", errors="replace")
+            has_nvenc = "h264_nvenc" in out
+            has_x264 = "libx264" in out
+        except Exception:
+            pass
+
+    preferred = "h264_nvenc" if has_nvenc else ("libx264" if has_x264 else "")
+    result = {
+        "ffmpeg": ffmpeg_bin,
+        "has_nvenc": has_nvenc,
+        "has_x264": has_x264,
+        "preferred_encoder": preferred,
+    }
+    with _FFMPEG_CAPS_LOCK:
+        _FFMPEG_CAPS = result
+    return dict(result)
+
+
+def is_mp4_moov_at_head(p: Path) -> bool:
+    """Quick atom scan of the first 64KB to check whether `moov` precedes `mdat`."""
+    if p.suffix.lower() not in (".mp4", ".m4v", ".mov"):
+        return False
+    try:
+        with p.open("rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return False
+    moov_idx = head.find(b"moov")
+    if moov_idx < 0:
+        return False
+    mdat_idx = head.find(b"mdat")
+    return mdat_idx < 0 or moov_idx < mdat_idx
+
+
+def _evict_video_cache_lru(cache_dir: Path, max_bytes: int) -> None:
+    if max_bytes <= 0 or not cache_dir.is_dir():
+        return
+    entries: list[tuple[float, int, Path]] = []
+    total = 0
+    for f in cache_dir.iterdir():
+        if not f.is_file() or f.suffix.lower() != ".mp4":
+            continue
+        if f.name.endswith(".tmp.mp4"):
+            continue
+        try:
+            st = f.stat()
+            entries.append((st.st_mtime, st.st_size, f))
+            total += st.st_size
+        except OSError:
+            continue
+    if total <= max_bytes:
+        return
+    entries.sort(key=lambda x: x[0])  # oldest first
+    for _, sz, fp in entries:
+        if total <= max_bytes:
+            break
+        try:
+            fp.unlink(missing_ok=True)
+            total -= sz
+        except OSError:
+            pass
+
+
+def get_or_build_video_preview(
+    raw_path: str,
+    max_height: int = 720,
+    *,
+    cache_dir: Path | None = None,
+    max_cache_bytes: int | None = None,
+) -> tuple[Path, str]:
+    """Return a lightweight faststart MP4 preview path (strictly read-only to original).
+
+    Returns `(preview_path, status_tag)` where status_tag is one of:
+    `cache-hit`, `original-faststart`, `faststart-remux`, `transcoded-nvenc`,
+    `transcoded-x264`, or `fallback-original`.
+    """
+    p = parse_media_path(raw_path)
+    if not p.is_file():
+        raise ValueError("目标不是文件")
+    st = p.stat()
+    size = st.st_size
+    cdir = cache_dir or _VIDEO_CACHE_DIR
+    limit_bytes = _VIDEO_CACHE_MAX_BYTES if max_cache_bytes is None else max_cache_bytes
+
+    # Already small & faststart-ready MP4 -> serve original directly with zero transcode delay
+    if p.suffix.lower() in (".mp4", ".m4v") and size <= 4 * 1024 * 1024 and is_mp4_moov_at_head(p):
+        return p, "original-faststart"
+
+    caps = detect_ffmpeg_capabilities()
+    ffmpeg_bin = caps.get("ffmpeg") or ""
+    if not ffmpeg_bin:
+        return p, "fallback-original"
+
+    h_cap = max(360, min(1080, int(max_height or 720)))
+    key_str = hashlib.sha256(f"{p}|{st.st_mtime_ns}|{size}|h{h_cap}".encode("utf-8")).hexdigest()[:20]
+    cdir.mkdir(parents=True, exist_ok=True)
+    cached_path = cdir / f"vp_{key_str}.mp4"
+
+    with _VIDEO_BUILD_LOCK_GUARD:
+        build_lock = _VIDEO_BUILD_LOCKS.setdefault(key_str, threading.Lock())
+
+    with build_lock:
+        if cached_path.is_file() and cached_path.stat().st_size > 0:
+            try:
+                os.utime(cached_path, None)  # Refresh LRU timestamp
+            except OSError:
+                pass
+            return cached_path, "cache-hit"
+
+        tmp_path = cdir / f"vp_{key_str}.{uuid.uuid4().hex[:6]}.tmp.mp4"
+        try:
+            # Small MP4 with moov at tail: instant lossless faststart remux (<0.2s)
+            if p.suffix.lower() in (".mp4", ".m4v") and size <= 4 * 1024 * 1024:
+                remux_cmd = [
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(p),
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    str(tmp_path),
+                ]
+                proc = subprocess.run(remux_cmd, capture_output=True, timeout=20.0, **_no_window_kwargs())
+                if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                    os.replace(tmp_path, cached_path)
+                    _evict_video_cache_lru(cdir, limit_bytes)
+                    return cached_path, "faststart-remux"
+                tmp_path.unlink(missing_ok=True)
+
+            # Build encoder attempt list: NVENC first (fast GPU), fallback to libx264 CPU
+            attempts: list[tuple[str, list[str]]] = []
+            vf_scale = f"scale=-2:'min({h_cap},ih)'"
+            if caps.get("has_nvenc"):
+                attempts.append(
+                    (
+                        "transcoded-nvenc",
+                        [
+                            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(p),
+                            "-vf", vf_scale,
+                            "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "28", "-b:v", "0",
+                            "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                            "-movflags", "+faststart",
+                            str(tmp_path),
+                        ],
+                    )
+                )
+            if caps.get("has_x264") or not attempts:
+                attempts.append(
+                    (
+                        "transcoded-x264",
+                        [
+                            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(p),
+                            "-vf", vf_scale,
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                            "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                            "-movflags", "+faststart",
+                            str(tmp_path),
+                        ],
+                    )
+                )
+
+            for tag, cmd in attempts:
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, timeout=90.0, **_no_window_kwargs())
+                    if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                        os.replace(tmp_path, cached_path)
+                        _evict_video_cache_lru(cdir, limit_bytes)
+                        return cached_path, tag
+                except Exception:
+                    pass
+                tmp_path.unlink(missing_ok=True)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    return p, "fallback-original"
 
 
 def parse_media_path(raw: str) -> Path:
@@ -282,49 +515,103 @@ def _resize_u8(img_u8: np.ndarray, max_dim: int) -> np.ndarray:
     return np.asarray(Image.fromarray(img_u8).resize((nw, nh), Image.Resampling.LANCZOS))
 
 
-def _encode_image_bytes(img_u8: np.ndarray, fmt: str = "webp") -> tuple[bytes, str]:
+def _encode_image_bytes(img_u8: np.ndarray, fmt: str = "webp", quality: int = 82) -> tuple[bytes, str]:
     f = (fmt or "webp").strip().lower()
+    q = max(50, min(98, int(quality or 82)))
     pil = Image.fromarray(img_u8)
     buf = io.BytesIO()
     if f == "png":
         pil.save(buf, format="PNG", compress_level=3)
         return buf.getvalue(), "image/png"
     if f in ("jpg", "jpeg"):
-        pil.save(buf, format="JPEG", quality=90)
+        pil.save(buf, format="JPEG", quality=q)
         return buf.getvalue(), "image/jpeg"
-    pil.save(buf, format="WEBP", quality=88, method=4)
+    pil.save(buf, format="WEBP", quality=q, method=4)
     return buf.getvalue(), "image/webp"
+
+
+def _render_cache_get(key: tuple[Any, ...]) -> tuple[bytes, str, str] | None:
+    with _RENDER_CACHE_LOCK:
+        hit = _RENDER_CACHE.get(key)
+        if hit is not None:
+            _RENDER_CACHE.move_to_end(key)
+        return hit
+
+
+def _render_cache_put(key: tuple[Any, ...], data: bytes, mime: str, etag: str) -> None:
+    global _RENDER_CACHE_BYTES
+    size = len(data)
+    if size <= 0 or size > _RENDER_CACHE_MAX_ENTRY_BYTES:
+        return
+    with _RENDER_CACHE_LOCK:
+        prev = _RENDER_CACHE.pop(key, None)
+        if prev is not None:
+            _RENDER_CACHE_BYTES = max(0, _RENDER_CACHE_BYTES - len(prev[0]))
+        while _RENDER_CACHE and (_RENDER_CACHE_BYTES + size) > _RENDER_CACHE_MAX_BYTES:
+            _, evicted = _RENDER_CACHE.popitem(last=False)
+            _RENDER_CACHE_BYTES = max(0, _RENDER_CACHE_BYTES - len(evicted[0]))
+        _RENDER_CACHE[key] = (data, mime, etag)
+        _RENDER_CACHE_BYTES += size
+
+
+def render_media_image_cached(
+    raw_path: str,
+    ev: float = 0.0,
+    tm: str = "aces",
+    max_dim: int = 1440,
+    fmt: str = "webp",
+    quality: int = 82,
+) -> tuple[bytes, str, str, bool]:
+    """Render an image/HDR with mtime+size keyed WebP/PNG LRU caching and weak ETag."""
+    p = parse_media_path(raw_path)
+    kind = classify_path(p)
+    if kind not in ("hdr", "image"):
+        raise ValueError(f"不支持作为图像渲染的文件类型：{p.suffix}")
+
+    st = p.stat()
+    eff_fmt = "png" if max_dim <= 0 else (fmt or "webp").strip().lower()
+    eff_q = max(50, min(98, int(quality or 82)))
+    cache_key = (str(p), st.st_mtime_ns, st.st_size, round(float(ev), 3), (tm or "").strip().lower(), int(max_dim), eff_fmt, eff_q)
+    etag = _make_weak_etag(*cache_key)
+
+    hit = _render_cache_get(cache_key)
+    if hit is not None:
+        return hit[0], hit[1], hit[2], True
+
+    # Fast-path for standard LDR images when no EV/tonemap/resize needed
+    if kind == "image" and abs(ev) < 1e-4 and tm in ("none", "aces", "auto", ""):
+        if max_dim <= 0 and st.st_size <= MAX_RAW_BYTES and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+            raw = p.read_bytes()
+            mime = sniff_image_mime(raw, mimetypes.guess_type(str(p))[0] or "image/png")
+            _render_cache_put(cache_key, raw, mime, etag)
+            return raw, mime, etag, False
+        with Image.open(p) as im:
+            im_rgb = im.convert("RGB")
+            arr = np.asarray(im_rgb, dtype=np.uint8)
+        arr = _resize_u8(arr, max_dim)
+        data, mime = _encode_image_bytes(arr, fmt=eff_fmt, quality=eff_q)
+        _render_cache_put(cache_key, data, mime, etag)
+        return data, mime, etag, False
+
+    rgb, _ = load_linear_rgb(p)
+    effective_tm = "linear" if (kind == "image" and tm in ("none", "auto", "")) else (tm or "aces")
+    u8 = _tonemap_to_u8(rgb, ev=ev, tm=effective_tm)
+    u8 = _resize_u8(u8, max_dim)
+    data, mime = _encode_image_bytes(u8, fmt=eff_fmt, quality=eff_q)
+    _render_cache_put(cache_key, data, mime, etag)
+    return data, mime, etag, False
 
 
 def render_media_image(
     raw_path: str,
     ev: float = 0.0,
     tm: str = "aces",
-    max_dim: int = 1600,
+    max_dim: int = 1440,
     fmt: str = "webp",
+    quality: int = 82,
 ) -> tuple[bytes, str]:
-    p = parse_media_path(raw_path)
-    kind = classify_path(p)
-    if kind not in ("hdr", "image"):
-        raise ValueError(f"不支持作为图像渲染的文件类型：{p.suffix}")
-
-    # Fast-path for standard LDR images when no EV/tonemap/resize needed
-    if kind == "image" and abs(ev) < 1e-4 and tm in ("none", "aces", "auto", ""):
-        if max_dim <= 0 and p.stat().st_size <= MAX_RAW_BYTES and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-            raw = p.read_bytes()
-            mime = sniff_image_mime(raw, mimetypes.guess_type(str(p))[0] or "image/png")
-            return raw, mime
-        with Image.open(p) as im:
-            im_rgb = im.convert("RGB")
-            arr = np.asarray(im_rgb, dtype=np.uint8)
-        arr = _resize_u8(arr, max_dim)
-        return _encode_image_bytes(arr, fmt="png" if max_dim <= 0 else fmt)
-
-    rgb, _ = load_linear_rgb(p)
-    effective_tm = "linear" if (kind == "image" and tm in ("none", "auto", "")) else (tm or "aces")
-    u8 = _tonemap_to_u8(rgb, ev=ev, tm=effective_tm)
-    u8 = _resize_u8(u8, max_dim)
-    return _encode_image_bytes(u8, fmt="png" if max_dim <= 0 else fmt)
+    data, mime, _, _ = render_media_image_cached(raw_path, ev=ev, tm=tm, max_dim=max_dim, fmt=fmt, quality=quality)
+    return data, mime
 
 
 def _align_pair(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -487,6 +774,12 @@ def inspect_media(raw_path: str) -> dict[str, Any]:
     if kind == "html":
         info["site_url"] = register_site_root(p)
 
+    if kind == "video":
+        caps = detect_ffmpeg_capabilities()
+        info["video_preview_available"] = bool(caps.get("ffmpeg"))
+        info["video_encoder"] = caps.get("preferred_encoder") or ""
+        info["moov_at_head"] = is_mp4_moov_at_head(p)
+
     # Collect viewable siblings in the same folder for quick Prev/Next & A/B Compare
     siblings: list[dict[str, Any]] = []
     try:
@@ -567,7 +860,8 @@ def read_raw_media_range(
     p = parse_media_path(raw_path)
     if not p.is_file():
         raise ValueError("目标不是文件")
-    total_size = p.stat().st_size
+    st = p.stat()
+    total_size = st.st_size
     ext = p.suffix.lower()
     mime = FILE_EXT_MIME.get(ext) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
     if ext in TEXT_SUFFIXES and mime == "application/octet-stream":
@@ -575,7 +869,8 @@ def read_raw_media_range(
 
     base_headers: dict[str, str] = {
         "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=60",
+        "Cache-Control": "private, max-age=300",
+        "ETag": _make_weak_etag(str(p), st.st_mtime_ns, total_size),
     }
     if head_only:
         base_headers["Content-Length"] = str(total_size)
