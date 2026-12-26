@@ -216,15 +216,24 @@ def get_or_build_video_preview(
     if p.suffix.lower() in (".mp4", ".m4v") and size <= 4 * 1024 * 1024 and is_mp4_moov_at_head(p):
         return p, "original-faststart"
 
-    caps = detect_ffmpeg_capabilities()
-    ffmpeg_bin = caps.get("ffmpeg") or ""
-    if not ffmpeg_bin:
-        return p, "fallback-original"
-
     h_cap = max(360, min(1080, int(max_height or 720)))
     key_str = hashlib.sha256(f"{p}|{st.st_mtime_ns}|{size}|h{h_cap}".encode("utf-8")).hexdigest()[:20]
     cdir.mkdir(parents=True, exist_ok=True)
     cached_path = cdir / f"vp_{key_str}.mp4"
+
+    # Fast-path: hit disk cache BEFORE probing ffmpeg encoders (avoids ~160ms cold probe on cache hits)
+    if cached_path.is_file():
+        try:
+            if cached_path.stat().st_size > 0:
+                os.utime(cached_path, None)
+                return cached_path, "cache-hit"
+        except OSError:
+            pass
+
+    caps = detect_ffmpeg_capabilities()
+    ffmpeg_bin = caps.get("ffmpeg") or ""
+    if not ffmpeg_bin:
+        return p, "fallback-original"
 
     with _VIDEO_BUILD_LOCK_GUARD:
         build_lock = _VIDEO_BUILD_LOCKS.setdefault(key_str, threading.Lock())
@@ -526,7 +535,7 @@ def _encode_image_bytes(img_u8: np.ndarray, fmt: str = "webp", quality: int = 82
     if f in ("jpg", "jpeg"):
         pil.save(buf, format="JPEG", quality=q)
         return buf.getvalue(), "image/jpeg"
-    pil.save(buf, format="WEBP", quality=q, method=4)
+    pil.save(buf, format="WEBP", quality=q, method=2)
     return buf.getvalue(), "image/webp"
 
 
@@ -788,7 +797,14 @@ def inspect_media(raw_path: str) -> dict[str, Any]:
                 continue
             ck = classify_path(child)
             if ck in ("hdr", "image", "html", "video", "svg", "pdf"):
-                siblings.append({"path": str(child.resolve()), "name": child.name, "kind": ck})
+                entry: dict[str, Any] = {"path": str(child.resolve()), "name": child.name, "kind": ck}
+                try:
+                    cst = child.stat()
+                    entry["size"] = cst.st_size
+                    entry["mtime"] = cst.st_mtime
+                except OSError:
+                    pass
+                siblings.append(entry)
     except OSError:
         pass
     siblings.sort(key=lambda s: _natural_sort_key(s["name"]))

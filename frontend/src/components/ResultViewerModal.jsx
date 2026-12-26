@@ -439,12 +439,49 @@ export function ResultViewerModal({
     });
   }, []);
 
-  if (!viewer?.open) return null;
-
-  const maxDim = pixelMode ? 0 : 1440;
+  const isCompactViewport = typeof window !== "undefined" && window.innerWidth <= 768;
+  const maxDim = pixelMode ? 0 : remoteMode && isCompactViewport ? 1080 : 1440;
+  const imgQuality = remoteMode && isCompactViewport ? 78 : 82;
+  const videoPreviewHeight = remoteMode && isCompactViewport ? 540 : 720;
   const imgFmt = pixelMode ? "png" : "webp";
   const effTm = isHdr || showLdrControls || tm !== "aces" ? tm : "none";
   const fileVer = info?.mtime ? `${Math.round(Number(info.mtime) * 1000)}_${Number(info.size || 0)}` : "";
+
+  // Quietly prefetch immediate prev/next image siblings so Next/Prev flips hit VPS LRU cache (~4ms)
+  useEffect(() => {
+    if (!viewer?.open || compareMode || pixelMode || !isImageLike || !info?.path || imageSiblings.length < 2) {
+      return;
+    }
+    const curLower = String(info.path).toLowerCase();
+    const idx = imageSiblings.findIndex((s) => String(s.path || "").toLowerCase() === curLower);
+    if (idx < 0) return;
+    const neighbors = [];
+    if (idx + 1 < imageSiblings.length) neighbors.push(imageSiblings[idx + 1]);
+    if (idx - 1 >= 0) neighbors.push(imageSiblings[idx - 1]);
+    if (!neighbors.length) return;
+
+    const timer = setTimeout(() => {
+      for (const nb of neighbors) {
+        if (!nb?.path) continue;
+        const nbVer = nb.mtime ? `${Math.round(Number(nb.mtime) * 1000)}_${Number(nb.size || 0)}` : "";
+        const nbTm = nb.kind === "hdr" ? "aces" : "none";
+        const url = mediaRenderUrl(nb.path, {
+          ev: 0,
+          tm: nbTm,
+          maxDim,
+          fmt: "webp",
+          quality: imgQuality,
+          v: nbVer,
+        });
+        const img = new Image();
+        img.decoding = "async";
+        img.src = url;
+      }
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [viewer?.open, compareMode, pixelMode, isImageLike, info?.path, imageSiblings, maxDim, imgQuality]);
+
+  if (!viewer?.open) return null;
 
   const openSibling = (p) => {
     setCurPath(p);
@@ -572,14 +609,18 @@ export function ResultViewerModal({
   };
 
   const singleImgUrl = isImageLike
-    ? mediaRenderUrl(info.path, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: 82, v: fileVer })
+    ? mediaRenderUrl(info.path, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: imgQuality, v: fileVer })
     : "";
   const videoSrc =
     kind === "video" && info?.path
-      ? mediaRawUrl(info.path, { preview: Boolean(videoPreviewMode && info.video_preview_available), v: fileVer })
+      ? mediaRawUrl(info.path, {
+          preview: Boolean(videoPreviewMode && info.video_preview_available),
+          maxHeight: videoPreviewHeight,
+          v: fileVer,
+        })
       : "";
-  const urlA = compareMode && pathA ? mediaRenderUrl(pathA, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: 82 }) : "";
-  const urlB = compareMode && pathB ? mediaRenderUrl(pathB, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: 82 }) : "";
+  const urlA = compareMode && pathA ? mediaRenderUrl(pathA, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: imgQuality }) : "";
+  const urlB = compareMode && pathB ? mediaRenderUrl(pathB, { ev: evApplied, tm: effTm, maxDim, fmt: imgFmt, quality: imgQuality }) : "";
   const urlDiff =
     compareMode && compareSub === "diff" && pathA && pathB
       ? mediaDiffUrl(pathA, pathB, { ev: evApplied, gain: diffGain, mode: diffMode, maxDim, fmt: imgFmt })

@@ -119,6 +119,7 @@ async def run_bridge_forever(
                 async with websockets.connect(
                     ws_url,
                     max_size=40 * 1024 * 1024,
+                    compression=None,
                     open_timeout=15,
                     ping_interval=20,
                     ping_timeout=20,

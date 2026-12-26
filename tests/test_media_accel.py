@@ -386,5 +386,7 @@ def test_video_preview_real_ffmpeg_faststart_and_cache_hit():
         assert src.read_bytes() == orig_bytes
 
         if tag1 != "original-faststart":
-            out2, tag2 = media_viewer.get_or_build_video_preview(str(src), max_height=720, cache_dir=cdir)
+            # Cache hit MUST succeed without probing ffmpeg (avoids ~160ms cold probe)
+            with mock.patch.object(media_viewer, "detect_ffmpeg_capabilities", side_effect=AssertionError("should not probe ffmpeg on cache hit")):
+                out2, tag2 = media_viewer.get_or_build_video_preview(str(src), max_height=720, cache_dir=cdir)
             assert out2 == out1 and tag2 == "cache-hit"

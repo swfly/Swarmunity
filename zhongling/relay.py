@@ -3975,14 +3975,20 @@ def main() -> None:
         )
     print()
 
-    uvicorn.run(
-        app,
-        host=args.host,
-        port=args.port,
-        ws_max_size=40 * 1024 * 1024,
-        timeout_graceful_shutdown=1,
-        log_level="info",
-    )
+    import inspect as _inspect
+
+    uv_kwargs: dict[str, Any] = {
+        "host": args.host,
+        "port": args.port,
+        "ws_max_size": 40 * 1024 * 1024,
+        "timeout_graceful_shutdown": 1,
+        "log_level": "info",
+    }
+    if "ws_per_message_deflate" in _inspect.signature(uvicorn.Config.__init__).parameters:
+        # Disable per-message zlib deflate: binary frames (MP4/WebP/PNG) are already compressed
+        # and JSON payloads already use explicit `http_resp_gz`, avoiding double-compression CPU waste.
+        uv_kwargs["ws_per_message_deflate"] = False
+    uvicorn.run(app, **uv_kwargs)
 
 
 if __name__ == "__main__":
