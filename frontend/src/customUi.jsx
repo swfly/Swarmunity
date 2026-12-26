@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useState } from "react";
 import htm from "htm";
 import {
+  BASE_PATH,
   IDEA_STATUS_LABELS,
   STATE_LABELS,
   api,
@@ -24,6 +25,8 @@ import { getLang, setLang, toggleLang, tr, useI18n } from "./i18n";
 import { renderMarkdown } from "./markdown";
 
 export const html = htm.bind(React.createElement);
+
+const CUSTOM_UI_CACHE_KEY = `zl_custom_ui_cache_v1:${BASE_PATH}`;
 
 export const CUSTOM_UI_SDK = Object.freeze({
   version: 1,
@@ -80,70 +83,237 @@ export function isCustomUiSafeMode() {
   }
 }
 
-export function useCustomUi() {
+export function clearCustomUiPending() {
+  if (typeof document === "undefined") return;
+  try {
+    document.documentElement.removeAttribute("data-custom-ui-pending");
+  } catch (_) {}
+}
+
+function readCachedCustomUi() {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(CUSTOM_UI_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeCachedCustomUi(mf) {
+  if (typeof window === "undefined") return;
+  try {
+    if (!mf || !mf.enabled) {
+      localStorage.removeItem(CUSTOM_UI_CACHE_KEY);
+      return;
+    }
+    localStorage.setItem(
+      CUSTOM_UI_CACHE_KEY,
+      JSON.stringify({
+        enabled: true,
+        has_style: Boolean(mf.has_style),
+        style_url: mf.style_url || "",
+        has_entry: Boolean(mf.has_entry),
+        entry_url: mf.entry_url || "",
+      })
+    );
+  } catch (_) {}
+}
+
+export function hasCachedCustomUi() {
+  if (isCustomUiSafeMode()) return false;
+  const cached = readCachedCustomUi();
+  return Boolean(
+    cached &&
+      cached.enabled &&
+      ((cached.has_entry && cached.entry_url) || (cached.has_style && cached.style_url))
+  );
+}
+
+function removeCustomUiStyles() {
+  if (typeof document === "undefined") return;
+  document.querySelectorAll('link[data-swarmunity-custom-ui="1"]').forEach((el) => {
+    try {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    } catch (_) {}
+  });
+}
+
+function waitLinkLoaded(linkEl, timeoutMs = 250) {
+  if (!linkEl || linkEl.sheet) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      linkEl.removeEventListener("load", done);
+      linkEl.removeEventListener("error", done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    linkEl.addEventListener("load", done, { once: true });
+    linkEl.addEventListener("error", done, { once: true });
+  });
+}
+
+async function syncCustomUiStyle(mf) {
+  if (typeof document === "undefined") return;
+  if (!mf?.has_style || !mf?.style_url) {
+    removeCustomUiStyles();
+    return;
+  }
+  const targetHref = appUrl(mf.style_url);
+  const existing = Array.from(document.querySelectorAll('link[data-swarmunity-custom-ui="1"]'));
+  const matching = existing.find((el) => el.getAttribute("href") === targetHref);
+  if (matching) {
+    for (const el of existing) {
+      if (el !== matching && el.parentNode) el.parentNode.removeChild(el);
+    }
+    await waitLinkLoaded(matching);
+    return;
+  }
+  const nextEl = document.createElement("link");
+  nextEl.rel = "stylesheet";
+  nextEl.dataset.swarmunityCustomUi = "1";
+  nextEl.href = targetHref;
+  document.head.appendChild(nextEl);
+  await waitLinkLoaded(nextEl);
+  for (const el of existing) {
+    if (el.parentNode) el.parentNode.removeChild(el);
+  }
+}
+
+let _preloadPromise = null;
+let _preloadState = {
+  done: false,
+  mod: null,
+  loadError: "",
+  manifest: null,
+  cleanupFn: null,
+};
+
+/**
+ * Eagerly fetch /api/custom-ui/manifest, sync custom style.css, import entry.js,
+ * and run init(CUSTOM_UI_SDK) once before React's first paint (idempotent singleton).
+ */
+export function preloadCustomUi() {
+  if (_preloadPromise) return _preloadPromise;
+
   const safeMode = isCustomUiSafeMode();
-  const [mod, setMod] = useState(null);
-  const [loadError, setLoadError] = useState("");
-  const [manifest, setManifest] = useState(null);
+  if (safeMode) {
+    removeCustomUiStyles();
+    clearCustomUiPending();
+    _preloadState = { done: true, mod: null, loadError: "", manifest: null, cleanupFn: null };
+    _preloadPromise = Promise.resolve(_preloadState);
+    return _preloadPromise;
+  }
+
+  _preloadPromise = (async () => {
+    try {
+      const res = await fetch(appUrl("/api/custom-ui/manifest"), { cache: "no-store" });
+      if (!res.ok) {
+        _preloadState = { done: true, mod: null, loadError: "", manifest: null, cleanupFn: null };
+        clearCustomUiPending();
+        return _preloadState;
+      }
+      const mf = await res.json();
+      writeCachedCustomUi(mf);
+
+      if (!mf || !mf.enabled) {
+        removeCustomUiStyles();
+        clearCustomUiPending();
+        _preloadState = { done: true, mod: null, loadError: "", manifest: mf || null, cleanupFn: null };
+        return _preloadState;
+      }
+
+      const styleTask = syncCustomUiStyle(mf);
+      let loaded = null;
+      let cleanupFn = null;
+
+      if (mf.has_entry && mf.entry_url) {
+        window.__SWARMUNITY_SDK__ = CUSTOM_UI_SDK;
+        loaded = await import(/* @vite-ignore */ appUrl(mf.entry_url));
+        if (typeof loaded?.init === "function") {
+          const ret = await loaded.init(CUSTOM_UI_SDK);
+          if (typeof ret === "function") cleanupFn = ret;
+        }
+      }
+
+      await styleTask;
+      _preloadState = { done: true, mod: loaded, loadError: "", manifest: mf, cleanupFn };
+      return _preloadState;
+    } catch (err) {
+      const msg = String(err?.stack || err?.message || err || "加载自定义 UI 失败");
+      console.error("[Swarmunity Custom UI Load Error]", err);
+      clearCustomUiPending();
+      _preloadState = { done: true, mod: null, loadError: msg, manifest: null, cleanupFn: null };
+      return _preloadState;
+    }
+  })();
+
+  return _preloadPromise;
+}
+
+export function useCustomUi({ disabled = false } = {}) {
+  const safeMode = isCustomUiSafeMode();
+  const skip = safeMode || disabled;
+  const [state, setState] = useState(() =>
+    skip
+      ? { done: true, mod: null, loadError: "", manifest: null }
+      : {
+          done: _preloadState.done,
+          mod: _preloadState.mod,
+          loadError: _preloadState.loadError,
+          manifest: _preloadState.manifest,
+        }
+  );
 
   useEffect(() => {
-    if (safeMode) return;
+    if (skip) {
+      clearCustomUiPending();
+      return;
+    }
     let alive = true;
-    let cleanupFn = null;
-    let styleEl = null;
-
-    (async () => {
-      try {
-        const res = await fetch(appUrl("/api/custom-ui/manifest"), { cache: "no-store" });
-        if (!res.ok) return;
-        const mf = await res.json();
-        if (!alive || !mf || !mf.enabled) return;
-        setManifest(mf);
-
-        if (mf.has_style && mf.style_url) {
-          styleEl = document.createElement("link");
-          styleEl.rel = "stylesheet";
-          styleEl.dataset.swarmunityCustomUi = "1";
-          styleEl.href = appUrl(mf.style_url);
-          document.head.appendChild(styleEl);
+    preloadCustomUi().then((res) => {
+      if (!alive) return;
+      setState((prev) => {
+        if (
+          prev.done === res.done &&
+          prev.mod === res.mod &&
+          prev.loadError === res.loadError &&
+          prev.manifest === res.manifest
+        ) {
+          return prev;
         }
-
-        if (mf.has_entry && mf.entry_url) {
-          window.__SWARMUNITY_SDK__ = CUSTOM_UI_SDK;
-          const loaded = await import(/* @vite-ignore */ appUrl(mf.entry_url));
-          if (!alive) return;
-          if (typeof loaded?.init === "function") {
-            const ret = await loaded.init(CUSTOM_UI_SDK);
-            if (typeof ret === "function") cleanupFn = ret;
-          }
-          if (!alive) {
-            if (cleanupFn) cleanupFn();
-            return;
-          }
-          setMod(loaded);
-          setLoadError("");
-        }
-      } catch (err) {
-        if (!alive) return;
-        const msg = String(err?.stack || err?.message || err || "加载自定义 UI 失败");
-        console.error("[Swarmunity Custom UI Load Error]", err);
-        setLoadError(msg);
-        setMod(null);
-      }
-    })();
-
+        return {
+          done: res.done,
+          mod: res.mod,
+          loadError: res.loadError,
+          manifest: res.manifest,
+        };
+      });
+    });
     return () => {
       alive = false;
-      try {
-        if (cleanupFn) cleanupFn();
-      } catch (_) {}
-      try {
-        if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
-      } catch (_) {}
     };
-  }, [safeMode]);
+  }, [skip]);
 
-  return { mod, loadError, safeMode, manifest };
+  useLayoutEffect(() => {
+    if (skip || state.done) {
+      clearCustomUiPending();
+    }
+  }, [skip, state.done]);
+
+  return {
+    mod: skip ? null : state.mod,
+    loadError: skip ? "" : state.loadError,
+    safeMode,
+    manifest: skip ? null : state.manifest,
+    ready: skip || state.done,
+  };
 }
 
 export class CustomUiErrorBoundary extends React.Component {

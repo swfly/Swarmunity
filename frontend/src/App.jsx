@@ -112,7 +112,9 @@ export default function App() {
   const { lang, setLang, tr } = useI18n();
   const isMobile = useIsMobile(768);
   const pluginOnly = useMemo(() => readPluginOnlyParams(), []);
-  const { mod: customUiMod, loadError: customUiLoadErr, safeMode: customUiSafeMode } = useCustomUi();
+  const { mod: customUiMod, loadError: customUiLoadErr, safeMode: customUiSafeMode } = useCustomUi({
+    disabled: pluginOnly.active,
+  });
   const {
     safeMode: pluginsSafeMode,
     plugins: installedPlugins,
@@ -299,6 +301,10 @@ export default function App() {
     try {
       document.querySelectorAll("link[rel='icon'], link[rel='apple-touch-icon']").forEach((el) => {
         el.setAttribute("href", brand.avatar);
+        if (el.rel === "icon") {
+          if (/\.svg(?:$|[?#])/i.test(brand.avatar)) el.setAttribute("type", "image/svg+xml");
+          else el.removeAttribute("type");
+        }
       });
     } catch (_) {}
     try {
