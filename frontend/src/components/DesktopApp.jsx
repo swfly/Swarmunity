@@ -26,7 +26,7 @@ import { renderInlineMd, renderMarkdown } from "../markdown";
 import { PluginToolbarSlot } from "../plugins";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { AskQuestionCard, extractPendingAskQuestions } from "./AskQuestionCard";
-import { AssistantAttachmentsPreview, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
+import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
 import { PredictionBar } from "./PredictionBar";
 import { RadarBoard } from "./RadarBoard";
@@ -34,6 +34,8 @@ import { SessionMemoryPanel } from "./SessionMemoryPanel";
 
 const CollabRoomView = React.lazy(() => import("./CollabRoomView"));
 import { formatUsagePillText, formatUsagePillTitle } from "./UsageModal";
+
+const EMPTY_MESSAGES = [];
 
 function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   const total = Number(counts?.total || 0);
@@ -54,7 +56,7 @@ function mascotSpeechFromCounts(counts, agentAttnCount, undercover = false) {
   return globalTr("☕ 当前所有对话都稳着呢，有新想法点我聊聊～", "☕ All sessions look steady — click me anytime to chat!");
 }
 
-function WorkCard({ it, snapshot, isCollab = false, onOpen, onPrefetch, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
+const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isCollab = false, onOpen, onPrefetch, onWake, onConvertManualToAgent, onOpenHandoff, handoffJob }) {
   const { tr } = useI18n();
   const hoverTimerRef = useRef(null);
   const ideas = it.memory?.ideas || [];
@@ -155,7 +157,7 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onPrefetch, onWake, 
           onClick={(e) => {
             e.stopPropagation();
             onOpenHandoff?.(it, {
-              targetEngine: pickAlternativeEngine(it.source_type, snapshot),
+              targetEngine: fallbackEngine,
               directFallback: true,
             });
           }}
@@ -207,7 +209,631 @@ function WorkCard({ it, snapshot, isCollab = false, onOpen, onPrefetch, onWake, 
       </div>
     </article>
   );
-}
+});
+
+const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
+  selectedItem,
+  snapshot,
+  opencodeModels,
+  predictionsState,
+  handoffJobs,
+  draftRef,
+  focusTick = 0,
+  onSendPrompt,
+  onQueuePrompt,
+  onAddIdea,
+  onPopDraft,
+  onPushDraftToQueue,
+  onRecallQueued,
+  onDeleteIdea,
+  onPatchMemory,
+  onHibernate,
+  onOpenHandoff,
+  onRefreshPrediction,
+  onStyleFeedback,
+  onUploadSessionFile,
+  onBumpScrollBottom,
+  toast,
+}) {
+  const { tr } = useI18n();
+  const initDraft = draftRef?.current?.workId === selectedItem.work_id ? draftRef.current : null;
+  const [promptText, setPromptText] = useState(() => initDraft?.text || "");
+  const [pendingImages, setPendingImages] = useState(() => initDraft?.images || []);
+  const [pendingFiles, setPendingFiles] = useState(() => initDraft?.files || []);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const pickedPredRef = useRef(initDraft?.pickedPred || "");
+  const promptInputRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  const syncDraft = (patch) => {
+    if (!draftRef) return;
+    const prev = draftRef.current && draftRef.current.workId === selectedItem.work_id
+      ? draftRef.current
+      : { workId: selectedItem.work_id, text: "", images: [], files: [], pickedPred: "", lastFocusTick: draftRef.current?.lastFocusTick || 0 };
+    draftRef.current = { ...prev, workId: selectedItem.work_id, ...patch };
+  };
+
+  const updatePromptText = (updater) => {
+    setPromptText((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      syncDraft({ text: next });
+      return next;
+    });
+  };
+
+  const updatePendingImages = (updater) => {
+    setPendingImages((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      syncDraft({ images: next });
+      return next;
+    });
+  };
+
+  const updatePendingFiles = (updater) => {
+    setPendingFiles((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      syncDraft({ files: next });
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!focusTick) return;
+    if (draftRef?.current && draftRef.current.lastFocusTick === focusTick) return;
+    if (draftRef?.current) draftRef.current.lastFocusTick = focusTick;
+    const t = setTimeout(() => promptInputRef.current?.focus(), 60);
+    return () => clearTimeout(t);
+  }, [focusTick, draftRef]);
+
+  const handleAttachFiles = async (fileList) => {
+    const arr = Array.from(fileList || []);
+    if (!arr.length) return;
+    let imgCount = pendingImages.length;
+    let fileCount = pendingFiles.length;
+    const nonImages = [];
+
+    for (const f of arr) {
+      if (isImageFile(f)) {
+        if (imgCount >= 4) {
+          toast("单条消息最多附带 4 张图片", "warn");
+          continue;
+        }
+        const res = await readImageFileToPending(f);
+        if (res?.error) toast(res.error, "warn");
+        else if (res) {
+          imgCount += 1;
+          updatePendingImages((prev) => [...prev.slice(0, 3), res]);
+        }
+      } else {
+        nonImages.push(f);
+      }
+    }
+
+    if (nonImages.length > 0 && onUploadSessionFile) {
+      setUploadingFiles(true);
+      try {
+        for (const f of nonImages) {
+          if (fileCount >= 6) {
+            toast("单条消息最多附带 6 个文件", "warn");
+            break;
+          }
+          const saved = await onUploadSessionFile(f);
+          if (saved) {
+            fileCount += 1;
+            updatePendingFiles((prev) => (prev.length >= 6 ? prev : [...prev, saved]));
+          }
+        }
+      } finally {
+        setUploadingFiles(false);
+      }
+    }
+  };
+
+  const handlePaste = async (e) => {
+    const dtItems = e.clipboardData?.items;
+    if (!dtItems) return;
+    const files = [];
+    for (const it of dtItems) {
+      if (it.kind === "file") {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      await handleAttachFiles(files);
+      const imgNum = files.filter((f) => isImageFile(f)).length;
+      const docNum = files.length - imgNum;
+      if (imgNum > 0 && docNum > 0) toast(`📎 已粘贴 ${imgNum} 张图片与 ${docNum} 个文件`);
+      else if (imgNum > 0) toast(`🖼 已粘贴 ${imgNum} 张图片`);
+      else toast(`📎 已附带 ${docNum} 个文件`);
+    }
+  };
+
+  const handleSend = async (overrideText = null, forcedOutcome = null) => {
+    if (!selectedItem || sending || uploadingFiles) return;
+    const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
+    if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
+    const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
+    const curPred = predictionsState?.predictions?.[selectedItem.work_id];
+    const hasReadyPred = curPred?.status === "ready" && (curPred?.suggestions || []).length > 0;
+
+    setSending(true);
+    try {
+      if (isRun && overrideText === null) {
+        const ok = await onQueuePrompt(selectedItem.work_id, finalPrompt, pendingImages, pendingFiles);
+        if (ok !== false) {
+          updatePromptText("");
+          updatePendingImages([]);
+          updatePendingFiles([]);
+        }
+      } else {
+        // Record implicit or explicit style-prediction feedback without blocking send
+        if (forcedOutcome) {
+          onStyleFeedback?.(selectedItem.work_id, {
+            outcome: forcedOutcome,
+            chosen_text: finalPrompt,
+            actual_user_text: finalPrompt,
+            title: selectedItem.title,
+            project: selectedItem.project,
+          });
+        } else if (pickedPredRef.current) {
+          const same = finalPrompt === pickedPredRef.current.trim();
+          onStyleFeedback?.(selectedItem.work_id, {
+            outcome: same ? "accepted_direct" : "accepted_edited",
+            chosen_text: pickedPredRef.current,
+            actual_user_text: finalPrompt,
+            title: selectedItem.title,
+            project: selectedItem.project,
+          });
+        } else if (hasReadyPred && finalPrompt) {
+          onStyleFeedback?.(selectedItem.work_id, {
+            outcome: "ignored_overridden",
+            actual_user_text: finalPrompt,
+            title: selectedItem.title,
+            project: selectedItem.project,
+          });
+        }
+        pickedPredRef.current = "";
+        syncDraft({ pickedPred: "" });
+
+        const sendPayload = {
+          prompt: finalPrompt,
+          images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
+          files: pendingFiles.map((f) => ({
+            id: f.id || "",
+            kind: "file",
+            name: f.name || "",
+            url: f.url || "",
+            mime_type: f.mime_type || "",
+            size: Number(f.size || 0),
+          })),
+          model: selectedItem.model || null,
+          mode: selectedItem.mode || "auto",
+          reasoning_effort: selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
+          idea_id: null,
+          auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
+        };
+        const prevPrompt = promptText;
+        const prevImages = pendingImages;
+        const prevFiles = pendingFiles;
+        if (overrideText === null) {
+          updatePromptText("");
+          updatePendingImages([]);
+          updatePendingFiles([]);
+        }
+        onBumpScrollBottom?.();
+        try {
+          await onSendPrompt(selectedItem.work_id, sendPayload);
+        } catch (err) {
+          if (overrideText === null) {
+            updatePromptText((cur) => (cur ? cur : prevPrompt));
+            updatePendingImages((cur) => (cur.length ? cur : prevImages));
+            updatePendingFiles((cur) => (cur.length ? cur : prevFiles));
+          }
+        }
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handlePopDraftClick = async (idea) => {
+    const popped = await onPopDraft(selectedItem.work_id, idea, promptText, pendingImages, pendingFiles);
+    if (typeof popped === "string") {
+      updatePromptText(popped);
+    } else if (popped) {
+      updatePromptText(popped.text || "");
+      updatePendingImages(popped.images || []);
+      updatePendingFiles(popped.files || []);
+    }
+    setTimeout(() => promptInputRef.current?.focus(), 40);
+  };
+
+  const eng = selectedItem.source_type || "agy";
+  const drawerModels = getEngineModels(snapshot, eng, selectedItem.worker, opencodeModels);
+  const drawerModes = getEngineModes(snapshot, eng);
+  const allIdeas = selectedItem.memory?.ideas || [];
+  const queuedIdeas = allIdeas.filter((i) => i.status === "ready");
+  const draftIdeas = allIdeas.filter((i) => i.status === "draft");
+  const w = selectedItem.worker;
+  const isSelectedRunning = w?.status === "running" || selectedItem.state === "running";
+
+  return (
+    <div
+      className={`reply-composer ${dragOver ? "drag-over" : ""}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={async (e) => {
+        e.preventDefault();
+        setDragOver(false);
+        if (e.dataTransfer?.files?.length) await handleAttachFiles(e.dataTransfer.files);
+      }}
+    >
+      {(selectedItem.state === "error" ||
+        (w && (w.status === "running" || w.status === "waiting_permission" || w.status === "error"))) && (() => {
+        const isErr = selectedItem.state === "error" || w?.status === "error";
+        return (
+          <div className={`composer-live-status ${isErr ? "error has-action" : ""}`}>
+            <span className="composer-live-status-text">
+              {isErr ? "✗" : w?.status === "waiting_permission" ? "🔐" : "⚡"}{" "}
+              {w?.status_detail || w?.last_error || (isErr ? "当前会话异常或额度受限" : w?.status)}
+            </span>
+            {isErr && (
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
+                onClick={() =>
+                  onOpenHandoff?.(selectedItem, {
+                    targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
+                    directFallback: true,
+                  })
+                }
+              >
+                🔀 换其他引擎接力
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
+      {!isSelectedRunning && (
+        <PredictionBar
+          key={selectedItem.work_id}
+          prediction={predictionsState?.predictions?.[selectedItem.work_id]}
+          predicting={(predictionsState?.predicting_ids || []).includes(selectedItem.work_id)}
+          onFill={(txt) => {
+            pickedPredRef.current = txt;
+            syncDraft({ pickedPred: txt });
+            updatePromptText(txt);
+            promptInputRef.current?.focus();
+          }}
+          onSendDirect={(txt) => handleSend(txt, "accepted_direct")}
+          onParkSession={async () => {
+            await onHibernate(selectedItem.work_id);
+            onStyleFeedback?.(selectedItem.work_id, {
+              outcome: "accepted_direct",
+              chosen_text: "[休眠放一放]",
+              actual_user_text: "[休眠放一放]",
+              title: selectedItem.title,
+              project: selectedItem.project,
+            });
+          }}
+          onDismiss={() =>
+            onStyleFeedback?.(selectedItem.work_id, {
+              outcome: "dismissed",
+              title: selectedItem.title,
+              project: selectedItem.project,
+            })
+          }
+          onRefresh={() => onRefreshPrediction?.(selectedItem.work_id)}
+        />
+      )}
+
+      {queuedIdeas.length > 0 && (
+        <div className="queue-strip">
+          <div className="queue-strip-head">
+            <span>{isSelectedRunning ? "⏳ 本轮跑完自动发" : "⏳ 待发队列（空闲中，不会自动发）"}</span>
+          </div>
+          {queuedIdeas.map((q, idx) => (
+            <div key={q.id} className="queue-strip-row">
+              <span className="queue-idx">#{idx + 1}</span>
+              {(q.images || []).length > 0 && (
+                <span className="queue-imgs">
+                  {q.images.slice(0, 3).map((im, ii) => (
+                    <img key={ii} src={appUrl(im.url)} alt={im.name || "图"} className="queue-thumb" />
+                  ))}
+                  {q.images.length > 3 && <span className="queue-img-more">+{q.images.length - 3}</span>}
+                </span>
+              )}
+              {(q.files || []).length > 0 && (
+                <span className="queue-files-badge" title={q.files.map((f) => f.name).join(", ")}>
+                  📎×{q.files.length}
+                </span>
+              )}
+              <span
+                className="queue-text"
+                title={
+                  q.text ||
+                  ((q.files || []).length > 0
+                    ? `[文件×${q.files.length}]`
+                    : `[图片×${(q.images || []).length}]`)
+                }
+              >
+                {q.text ||
+                  ((q.files || []).length > 0
+                    ? `[文件×${q.files.length}] ${q.files[0]?.name || ""}`
+                    : `[图片×${(q.images || []).length}]`)}
+              </span>
+              <div className="queue-row-btns">
+                {!isSelectedRunning && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    onClick={async () => {
+                      onBumpScrollBottom?.();
+                      await onSendPrompt(selectedItem.work_id, {
+                        prompt: q.text || "",
+                        images: (q.images || []).map((im) => ({
+                          mime_type: im.mime_type || "image/png",
+                          url: im.url || "",
+                          data: "",
+                          name: im.name || "",
+                        })),
+                        files: (q.files || []).map((f) => ({
+                          id: f.id || "",
+                          kind: "file",
+                          name: f.name || "",
+                          url: f.url || "",
+                          mime_type: f.mime_type || "",
+                          size: Number(f.size || 0),
+                        })),
+                        model: selectedItem.model || null,
+                        mode: selectedItem.mode || "auto",
+                        reasoning_effort:
+                          selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
+                        idea_id: q.id,
+                        auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
+                      });
+                    }}
+                  >
+                    ▶ 立刻发
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => onRecallQueued(selectedItem.work_id, q.id)}
+                >
+                  撤回
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => onDeleteIdea(selectedItem.work_id, q.id)}
+                  title="删除"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {draftIdeas.length > 0 && (
+        <div className="composer-ideas-bar">
+          {draftIdeas.map((idea) => (
+            <div key={idea.id} className="draft-chip">
+              <button
+                type="button"
+                className="draft-chip-main"
+                title="点一下取出到输入框（同时从此处移除）"
+                onClick={() => handlePopDraftClick(idea)}
+              >
+                💡 {(idea.images || []).length > 0 ? `🖼×${idea.images.length} ` : ""}
+                {(idea.files || []).length > 0 ? `📎×${idea.files.length} ` : ""}
+                {idea.text
+                  ? idea.text.slice(0, 34)
+                  : (idea.files || []).length > 0
+                  ? idea.files[0]?.name || "文件草稿"
+                  : "图片草稿"}
+              </button>
+              {isSelectedRunning && (
+                <button
+                  type="button"
+                  className="draft-chip-act"
+                  title="排入队列，本轮跑完自动发"
+                  onClick={() => onPushDraftToQueue(selectedItem.work_id, idea.id)}
+                >
+                  ⏳
+                </button>
+              )}
+              <button
+                type="button"
+                className="draft-chip-act del"
+                title="删除草稿"
+                onClick={() => onDeleteIdea(selectedItem.work_id, idea.id)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {pendingImages.length > 0 && (
+        <div className="composer-images-bar">
+          {pendingImages.map((img) => (
+            <div key={img.id} className="img-thumb-wrap">
+              <img src={img.dataUrl} alt={img.name} />
+              <button
+                type="button"
+                className="img-thumb-rm"
+                onClick={() => updatePendingImages((prev) => prev.filter((x) => x.id !== img.id))}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {(pendingFiles.length > 0 || uploadingFiles) && (
+        <div className="composer-files-bar">
+          {pendingFiles.map((f) => (
+            <div key={f.id || f.url} className="file-chip" title={f.name}>
+              <span className="file-chip-ico">{fileKindIcon(f.name, f.mime_type)}</span>
+              <span className="file-chip-name">{f.name}</span>
+              {f.size ? <span className="file-chip-size">{formatFileSize(f.size)}</span> : null}
+              <button
+                type="button"
+                className="file-chip-rm"
+                onClick={() => updatePendingFiles((prev) => prev.filter((x) => (x.id || x.url) !== (f.id || f.url)))}
+                aria-label={tr("移除文件", "Remove file")}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          {uploadingFiles && (
+            <span className="file-chip is-uploading">⏳ {tr("正在上传文件…", "Uploading…")}</span>
+          )}
+        </div>
+      )}
+
+      <textarea
+        ref={promptInputRef}
+        rows={3}
+        value={promptText}
+        onChange={(e) => updatePromptText(e.target.value)}
+        onPaste={handlePaste}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+            e.preventDefault();
+            handleSend();
+          }
+        }}
+        placeholder={
+          isSelectedRunning
+            ? tr("运行中，回车自动排队发…", "Running… Enter to queue")
+            : tr("输入消息或拖入文件… (Enter 发送)", "Type a message or drop files… (Enter)")
+        }
+      />
+
+      <div className="composer-foot">
+        <div className="composer-opts">
+          <select
+            value={selectedItem.model || ""}
+            onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
+          >
+            <option value="">{tr(`默认（跟随 ${eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : eng === "kiro" ? "Kiro" : "agy"} 设置）`, `Default (${eng})`)}</option>
+            {selectedItem.model && !drawerModels.some((m) => m.id === selectedItem.model) && (
+              <option value={selectedItem.model}>{selectedItem.model}</option>
+            )}
+            {drawerModels.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+          <select
+            value={selectedItem.mode || "auto"}
+            onChange={(e) => onPatchMemory(selectedItem.work_id, { mode: e.target.value })}
+          >
+            {drawerModes.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+          {(() => {
+            const efforts = getEngineEfforts(snapshot, eng, selectedItem.model || "", selectedItem.worker);
+            const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
+            if (!efforts.length && !curEff) return null;
+            if (selectedItem.worker?.connected && !efforts.length && (selectedItem.worker?.available_models?.length || 0) > 0) return null;
+            return (
+              <select
+                value={curEff}
+                onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}
+                title={tr("思考强度 (Thought Level / Effort)", "Thinking Level / Reasoning Effort")}
+              >
+                <option value="">{tr("思考：默认", "Effort: Default")}</option>
+                {curEff && !efforts.some((ef) => ef.id === curEff) && (
+                  <option value={curEff}>{tr(`思考：${curEff}`, `Effort: ${curEff}`)}</option>
+                )}
+                {efforts.map((ef) => (
+                  <option key={ef.id} value={ef.id}>
+                    {tr(`思考：${ef.name}`, `Effort: ${ef.name}`)}
+                  </option>
+                ))}
+              </select>
+            );
+          })()}
+          <label className="inline-check">
+            <input
+              type="checkbox"
+              checked={Boolean(selectedItem.memory?.auto_approve ?? true)}
+              onChange={(e) => onPatchMemory(selectedItem.work_id, { auto_approve: e.target.checked })}
+            />
+            <span>{tr("自动放行权限", "Auto-approve")}</span>
+          </label>
+        </div>
+        <div className="composer-btns">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              handleAttachFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            disabled={uploadingFiles}
+            onClick={() => fileInputRef.current?.click()}
+            title={tr("上传图片或通用文件（表格 / PDF / Word / 代码 / 压缩包）", "Attach images or files (Excel / PDF / Word / code / zip)")}
+          >
+            {uploadingFiles ? "⏳" : "📎"} {tr("附件", "Attach")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            disabled={uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
+            onClick={async () => {
+              if (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0) return;
+              const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages, pendingFiles);
+              if (ok !== false) {
+                updatePromptText("");
+                updatePendingImages([]);
+                updatePendingFiles([]);
+              }
+            }}
+          >
+            💡 {tr("存草稿", "Draft")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={sending || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
+            onClick={() => handleSend()}
+          >
+            {sending ? tr("发送中…", "Sending…") : isSelectedRunning ? tr("⏳ 排队发", "⏳ Queue") : tr("⚡ 发送", "⚡ Send")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
 
 export function DesktopApp({
   snapshot,
@@ -340,58 +966,27 @@ export function DesktopApp({
     }
   });
 
-  // Session Drawer local UI state
+  // Session Drawer local UI state (typing state isolated inside DesktopSessionComposer)
   const [drawerTab, setDrawerTab] = useState("session");
   const [recapOpen, setRecapOpen] = useState(false);
-  const [promptText, setPromptText] = useState("");
-  const [pendingImages, setPendingImages] = useState([]);
-  const [pendingFiles, setPendingFiles] = useState([]);
-  const [uploadingFiles, setUploadingFiles] = useState(false);
-  const [sending, setSending] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
   const [sessionScrollTick, setSessionScrollTick] = useState(0);
-  const pickedPredRef = useRef("");
-  const promptInputRef = useRef(null);
-  const fileInputRef = useRef(null);
+  const [composerFocusTick, setComposerFocusTick] = useState(0);
+  const sessionDraftRef = useRef({ workId: null, text: "", images: [], files: [], pickedPred: "", lastFocusTick: 0 });
+  const handleBumpScrollBottom = useCallback(() => setSessionScrollTick((n) => n + 1), []);
   const drawerBackdrop = useBackdropClose(() => {
     onCloseWork?.();
     onCloseChat?.();
     onCloseExternalCollab?.();
   });
 
-  // Assistant chat local input & multimodal attachments (audio / image)
-  const [chatInput, setChatInput] = useState("");
-  const [chatAtts, setChatAtts] = useState([]);
-  const [chatUploading, setChatUploading] = useState(false);
+  // Assistant chat scroll & draft persistence (typing state isolated inside AssistantChatComposer)
+  const chatDraftRef = useRef({ text: "", atts: [] });
   const chatStickBottomRef = useRef(true);
   const lastChatTailIdRef = useRef("");
-  const chatFileInputRef = useRef(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef(null);
   const chatScrollRef = useRef(null);
-
-  const handleAddChatFiles = async (fileList) => {
-    const arr = Array.from(fileList || []);
-    if (!arr.length || !onUploadChatFile) return;
-    setChatUploading(true);
-    try {
-      let currentCount = chatAtts.length;
-      for (const f of arr) {
-        if (currentCount >= 4) {
-          toast("单条最多附带 4 个文件", "warn");
-          break;
-        }
-        const saved = await onUploadChatFile(f);
-        if (saved) {
-          currentCount += 1;
-          setChatAtts((prev) => (prev.length >= 4 ? prev : [...prev, saved]));
-        }
-      }
-    } finally {
-      setChatUploading(false);
-    }
-  };
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -419,16 +1014,17 @@ export function DesktopApp({
   useEffect(() => {
     setDrawerTab("session");
     setRecapOpen(false);
-    setPromptText("");
-    setPendingImages([]);
-    setPendingFiles([]);
-    setUploadingFiles(false);
-    setSending(false);
-    setDragOver(false);
     setConfirmDel(false);
-    pickedPredRef.current = "";
+    sessionDraftRef.current = {
+      workId: selectedWorkId,
+      text: "",
+      images: [],
+      files: [],
+      pickedPred: "",
+      lastFocusTick: sessionDraftRef.current?.lastFocusTick || 0,
+    };
     if (selectedWorkId) {
-      setTimeout(() => promptInputRef.current?.focus(), 60);
+      setComposerFocusTick((n) => n + 1);
     }
   }, [selectedWorkId]);
 
@@ -449,10 +1045,13 @@ export function DesktopApp({
     }
   }, []);
 
-  const submitChatMessage = (txt, atts = []) => {
-    scrollChatToBottom(true);
-    onSendChat(txt, atts);
-  };
+  const submitChatMessage = useCallback(
+    (txt, atts = []) => {
+      scrollChatToBottom(true);
+      onSendChat(txt, atts);
+    },
+    [scrollChatToBottom, onSendChat]
+  );
 
   useEffect(() => {
     if (chatOpen) {
@@ -587,180 +1186,44 @@ export function DesktopApp({
     return sortStableItems(list);
   }, [visiblePool, activeTab, selectedProject, search, collabMap]);
 
-  const handleAttachFiles = async (fileList) => {
-    const arr = Array.from(fileList || []);
-    if (!arr.length) return;
-    let imgCount = pendingImages.length;
-    let fileCount = pendingFiles.length;
-    const nonImages = [];
-
-    for (const f of arr) {
-      if (isImageFile(f)) {
-        if (imgCount >= 4) {
-          toast("单条消息最多附带 4 张图片", "warn");
-          continue;
-        }
-        const res = await readImageFileToPending(f);
-        if (res?.error) toast(res.error, "warn");
-        else if (res) {
-          imgCount += 1;
-          setPendingImages((prev) => [...prev.slice(0, 3), res]);
-        }
-      } else {
-        nonImages.push(f);
-      }
-    }
-
-    if (nonImages.length > 0 && onUploadSessionFile) {
-      setUploadingFiles(true);
-      try {
-        for (const f of nonImages) {
-          if (fileCount >= 6) {
-            toast("单条消息最多附带 6 个文件", "warn");
-            break;
-          }
-          const saved = await onUploadSessionFile(f);
-          if (saved) {
-            fileCount += 1;
-            setPendingFiles((prev) => (prev.length >= 6 ? prev : [...prev, saved]));
-          }
-        }
-      } finally {
-        setUploadingFiles(false);
-      }
-    }
-  };
-
-  const handlePaste = async (e) => {
-    const dtItems = e.clipboardData?.items;
-    if (!dtItems) return;
-    const files = [];
-    for (const it of dtItems) {
-      if (it.kind === "file") {
-        const f = it.getAsFile();
-        if (f) files.push(f);
-      }
-    }
-    if (files.length > 0) {
-      e.preventDefault();
-      await handleAttachFiles(files);
-      const imgNum = files.filter((f) => isImageFile(f)).length;
-      const docNum = files.length - imgNum;
-      if (imgNum > 0 && docNum > 0) toast(`📎 已粘贴 ${imgNum} 张图片与 ${docNum} 个文件`);
-      else if (imgNum > 0) toast(`🖼 已粘贴 ${imgNum} 张图片`);
-      else toast(`📎 已附带 ${docNum} 个文件`);
-    }
-  };
-
-  const handleSend = async (overrideText = null, forcedOutcome = null) => {
-    if (!selectedItem || sending || uploadingFiles) return;
-    const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
-    if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
-    const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
-    const curPred = predictionsState?.predictions?.[selectedItem.work_id];
-    const hasReadyPred = curPred?.status === "ready" && (curPred?.suggestions || []).length > 0;
-
-    setSending(true);
-    try {
-      if (isRun && overrideText === null) {
-        const ok = await onQueuePrompt(selectedItem.work_id, finalPrompt, pendingImages, pendingFiles);
-        if (ok !== false) {
-          setPromptText("");
-          setPendingImages([]);
-          setPendingFiles([]);
-        }
-      } else {
-        // Record implicit or explicit style-prediction feedback without blocking send
-        if (forcedOutcome) {
-          onStyleFeedback?.(selectedItem.work_id, {
-            outcome: forcedOutcome,
-            chosen_text: finalPrompt,
-            actual_user_text: finalPrompt,
-            title: selectedItem.title,
-            project: selectedItem.project,
-          });
-        } else if (pickedPredRef.current) {
-          const same = finalPrompt === pickedPredRef.current.trim();
-          onStyleFeedback?.(selectedItem.work_id, {
-            outcome: same ? "accepted_direct" : "accepted_edited",
-            chosen_text: pickedPredRef.current,
-            actual_user_text: finalPrompt,
-            title: selectedItem.title,
-            project: selectedItem.project,
-          });
-        } else if (hasReadyPred && finalPrompt) {
-          onStyleFeedback?.(selectedItem.work_id, {
-            outcome: "ignored_overridden",
-            actual_user_text: finalPrompt,
-            title: selectedItem.title,
-            project: selectedItem.project,
-          });
-        }
-        pickedPredRef.current = "";
-
-        const sendPayload = {
-          prompt: finalPrompt,
-          images: pendingImages.map((i) => ({ mime_type: i.mime_type, data: i.base64 || "", url: i.url || "", name: i.name })),
-          files: pendingFiles.map((f) => ({
-            id: f.id || "",
-            kind: "file",
-            name: f.name || "",
-            url: f.url || "",
-            mime_type: f.mime_type || "",
-            size: Number(f.size || 0),
-          })),
-          model: selectedItem.model || null,
-          mode: selectedItem.mode || "auto",
-          reasoning_effort: selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
-          idea_id: null,
-          auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
-        };
-        const prevPrompt = promptText;
-        const prevImages = pendingImages;
-        const prevFiles = pendingFiles;
-        if (overrideText === null) {
-          setPromptText("");
-          setPendingImages([]);
-          setPendingFiles([]);
-        }
-        setSessionScrollTick((n) => n + 1);
-        try {
-          await onSendPrompt(selectedItem.work_id, sendPayload);
-        } catch (err) {
-          if (overrideText === null) {
-            setPromptText((cur) => (cur ? cur : prevPrompt));
-            setPendingImages((cur) => (cur.length ? cur : prevImages));
-            setPendingFiles((cur) => (cur.length ? cur : prevFiles));
-          }
-        }
-      }
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handlePopDraftClick = async (idea) => {
+  const handlePopDraftFromMemory = async (idea) => {
     if (!selectedItem) return;
-    const popped = await onPopDraft(selectedItem.work_id, idea, promptText, pendingImages, pendingFiles);
+    const cur =
+      sessionDraftRef.current && sessionDraftRef.current.workId === selectedItem.work_id
+        ? sessionDraftRef.current
+        : { workId: selectedItem.work_id, text: "", images: [], files: [], pickedPred: "" };
+    const popped = await onPopDraft(selectedItem.work_id, idea, cur.text, cur.images, cur.files);
     if (typeof popped === "string") {
-      setPromptText(popped);
+      sessionDraftRef.current = {
+        workId: selectedItem.work_id,
+        text: popped,
+        images: cur.images || [],
+        files: cur.files || [],
+        pickedPred: "",
+        lastFocusTick: sessionDraftRef.current?.lastFocusTick || 0,
+      };
     } else if (popped) {
-      setPromptText(popped.text || "");
-      setPendingImages(popped.images || []);
-      setPendingFiles(popped.files || []);
+      sessionDraftRef.current = {
+        workId: selectedItem.work_id,
+        text: popped.text || "",
+        images: popped.images || [],
+        files: popped.files || [],
+        pickedPred: "",
+        lastFocusTick: sessionDraftRef.current?.lastFocusTick || 0,
+      };
     }
     setDrawerTab("session");
-    setTimeout(() => promptInputRef.current?.focus(), 40);
+    setComposerFocusTick((n) => n + 1);
   };
 
-  const eng = selectedItem?.source_type || "agy";
-  const drawerModels = getEngineModels(snapshot, eng, selectedItem?.worker, opencodeModels);
-  const drawerModes = getEngineModes(snapshot, eng);
   const allIdeas = selectedItem?.memory?.ideas || [];
-  const queuedIdeas = allIdeas.filter((i) => i.status === "ready");
   const draftIdeas = allIdeas.filter((i) => i.status === "draft");
   const w = selectedItem?.worker;
   const isSelectedRunning = w?.status === "running" || selectedItem?.state === "running";
+  const pendingAsk = useMemo(() => {
+    if (!selectedItem || selectedItem.source_type === "manual" || w?.pending_permission) return null;
+    return extractPendingAskQuestions(sessionDetail?.messages, isSelectedRunning);
+  }, [selectedItem?.work_id, selectedItem?.source_type, w?.pending_permission, sessionDetail?.messages, isSelectedRunning]);
 
   return (
     <div className="app-shell">
@@ -1199,7 +1662,11 @@ export function DesktopApp({
                     <WorkCard
                       key={it.work_id}
                       it={it}
-                      snapshot={snapshot}
+                      fallbackEngine={
+                        it.source_type !== "manual" && (it.state === "error" || it.worker?.status === "error")
+                          ? pickAlternativeEngine(it.source_type, snapshot)
+                          : ""
+                      }
                       isCollab={collabMap?.[it.work_id]?.mode === "collab"}
                       onOpen={onSelectWork}
                       onPrefetch={onPrefetchWork}
@@ -1559,7 +2026,7 @@ export function DesktopApp({
                 </div>
               ) : (
                 <MessageList
-                  messages={sessionDetail?.messages || []}
+                  messages={sessionDetail?.messages || EMPTY_MESSAGES}
                   hasMoreOlder={Boolean(sessionDetail?.has_more)}
                   totalMessages={Number(sessionDetail?.total_messages || 0)}
                   loadingOlder={loadingOlderMessages}
@@ -1573,406 +2040,57 @@ export function DesktopApp({
               )}
 
               {/* Interactive ask_question Choice Card (agy / ACP) */}
-              {selectedItem.source_type !== "manual" && !w?.pending_permission && (() => {
-                const drawerRunning = selectedItem.worker?.status === "running" || selectedItem.state === "running";
-                const pendingAsk = extractPendingAskQuestions(sessionDetail?.messages, drawerRunning);
-                if (!pendingAsk) return null;
-                return (
-                  <div className="askq-wrap">
-                    <AskQuestionCard
-                      keyId={`${selectedItem.work_id}:${pendingAsk.messageId}`}
-                      questions={pendingAsk.questions}
-                      onSubmit={({ text }) => {
-                        if (!text) return;
-                        setSessionScrollTick((n) => n + 1);
-                        return onSendPrompt(selectedItem.work_id, {
-                          prompt: text,
-                          images: [],
-                          files: [],
-                          model: selectedItem.model || null,
-                          mode: selectedItem.mode || "auto",
-                          reasoning_effort:
-                            selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
-                          idea_id: null,
-                          auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
-                        });
-                      }}
-                    />
-                  </div>
-                );
-              })()}
+              {pendingAsk && (
+                <div className="askq-wrap">
+                  <AskQuestionCard
+                    keyId={`${selectedItem.work_id}:${pendingAsk.messageId}`}
+                    questions={pendingAsk.questions}
+                    onSubmit={({ text }) => {
+                      if (!text) return;
+                      handleBumpScrollBottom();
+                      return onSendPrompt(selectedItem.work_id, {
+                        prompt: text,
+                        images: [],
+                        files: [],
+                        model: selectedItem.model || null,
+                        mode: selectedItem.mode || "auto",
+                        reasoning_effort:
+                          selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
+                        idea_id: null,
+                        auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
+                      });
+                    }}
+                  />
+                </div>
+              )}
 
               {/* Sticky Desktop Composer */}
               {selectedItem.source_type !== "manual" && (
-                <div
-                  className={`reply-composer ${dragOver ? "drag-over" : ""}`}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragOver(true);
-                  }}
-                  onDragLeave={() => setDragOver(false)}
-                  onDrop={async (e) => {
-                    e.preventDefault();
-                    setDragOver(false);
-                    if (e.dataTransfer?.files?.length) await handleAttachFiles(e.dataTransfer.files);
-                  }}
-                >
-                  {(selectedItem.state === "error" ||
-                    (w && (w.status === "running" || w.status === "waiting_permission" || w.status === "error"))) && (() => {
-                    const isErr = selectedItem.state === "error" || w?.status === "error";
-                    return (
-                      <div className={`composer-live-status ${isErr ? "error has-action" : ""}`}>
-                        <span className="composer-live-status-text">
-                          {isErr ? "✗" : w?.status === "waiting_permission" ? "🔐" : "⚡"}{" "}
-                          {w?.status_detail || w?.last_error || (isErr ? "当前会话异常或额度受限" : w?.status)}
-                        </span>
-                        {isErr && (
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-primary"
-                            disabled={handoffJobs?.[selectedItem.work_id]?.status === "running"}
-                            onClick={() =>
-                              onOpenHandoff?.(selectedItem, {
-                                targetEngine: pickAlternativeEngine(selectedItem.source_type, snapshot),
-                                directFallback: true,
-                              })
-                            }
-                          >
-                            🔀 换其他引擎接力
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })()}
-
-                  {!isSelectedRunning && (
-                    <PredictionBar
-                      key={selectedItem.work_id}
-                      prediction={predictionsState?.predictions?.[selectedItem.work_id]}
-                      predicting={(predictionsState?.predicting_ids || []).includes(selectedItem.work_id)}
-                      onFill={(txt) => {
-                        pickedPredRef.current = txt;
-                        setPromptText(txt);
-                        promptInputRef.current?.focus();
-                      }}
-                      onSendDirect={(txt) => handleSend(txt, "accepted_direct")}
-                      onParkSession={async () => {
-                        await onHibernate(selectedItem.work_id);
-                        onStyleFeedback?.(selectedItem.work_id, {
-                          outcome: "accepted_direct",
-                          chosen_text: "[休眠放一放]",
-                          actual_user_text: "[休眠放一放]",
-                          title: selectedItem.title,
-                          project: selectedItem.project,
-                        });
-                      }}
-                      onDismiss={() =>
-                        onStyleFeedback?.(selectedItem.work_id, {
-                          outcome: "dismissed",
-                          title: selectedItem.title,
-                          project: selectedItem.project,
-                        })
-                      }
-                      onRefresh={() => onRefreshPrediction?.(selectedItem.work_id)}
-                    />
-                  )}
-
-                  {queuedIdeas.length > 0 && (
-                    <div className="queue-strip">
-                      <div className="queue-strip-head">
-                        <span>{isSelectedRunning ? "⏳ 本轮跑完自动发" : "⏳ 待发队列（空闲中，不会自动发）"}</span>
-                      </div>
-                      {queuedIdeas.map((q, idx) => (
-                        <div key={q.id} className="queue-strip-row">
-                          <span className="queue-idx">#{idx + 1}</span>
-                          {(q.images || []).length > 0 && (
-                            <span className="queue-imgs">
-                              {q.images.slice(0, 3).map((im, ii) => (
-                                <img key={ii} src={appUrl(im.url)} alt={im.name || "图"} className="queue-thumb" />
-                              ))}
-                              {q.images.length > 3 && <span className="queue-img-more">+{q.images.length - 3}</span>}
-                            </span>
-                          )}
-                          {(q.files || []).length > 0 && (
-                            <span className="queue-files-badge" title={q.files.map((f) => f.name).join(", ")}>
-                              📎×{q.files.length}
-                            </span>
-                          )}
-                          <span
-                            className="queue-text"
-                            title={
-                              q.text ||
-                              ((q.files || []).length > 0
-                                ? `[文件×${q.files.length}]`
-                                : `[图片×${(q.images || []).length}]`)
-                            }
-                          >
-                            {q.text ||
-                              ((q.files || []).length > 0
-                                ? `[文件×${q.files.length}] ${q.files[0]?.name || ""}`
-                                : `[图片×${(q.images || []).length}]`)}
-                          </span>
-                          <div className="queue-row-btns">
-                            {!isSelectedRunning && (
-                              <button
-                                type="button"
-                                className="btn btn-xs btn-primary"
-                                onClick={async () => {
-                                  setSessionScrollTick((n) => n + 1);
-                                  await onSendPrompt(selectedItem.work_id, {
-                                    prompt: q.text || "",
-                                    images: (q.images || []).map((im) => ({
-                                      mime_type: im.mime_type || "image/png",
-                                      url: im.url || "",
-                                      data: "",
-                                      name: im.name || "",
-                                    })),
-                                    files: (q.files || []).map((f) => ({
-                                      id: f.id || "",
-                                      kind: "file",
-                                      name: f.name || "",
-                                      url: f.url || "",
-                                      mime_type: f.mime_type || "",
-                                      size: Number(f.size || 0),
-                                    })),
-                                    model: selectedItem.model || null,
-                                    mode: selectedItem.mode || "auto",
-                                    reasoning_effort:
-                                      selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? null,
-                                    idea_id: q.id,
-                                    auto_approve: Boolean(selectedItem.memory?.auto_approve ?? true),
-                                  });
-                                }}
-                              >
-                                ▶ 立刻发
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn btn-xs btn-ghost"
-                              onClick={() => onRecallQueued(selectedItem.work_id, q.id)}
-                            >
-                              撤回
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-xs btn-ghost"
-                              onClick={() => onDeleteIdea(selectedItem.work_id, q.id)}
-                              title="删除"
-                            >
-                              ×
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {draftIdeas.length > 0 && (
-                    <div className="composer-ideas-bar">
-                      {draftIdeas.map((idea) => (
-                        <div key={idea.id} className="draft-chip">
-                          <button
-                            type="button"
-                            className="draft-chip-main"
-                            title="点一下取出到输入框（同时从此处移除）"
-                            onClick={() => handlePopDraftClick(idea)}
-                          >
-                            💡 {(idea.images || []).length > 0 ? `🖼×${idea.images.length} ` : ""}
-                            {(idea.files || []).length > 0 ? `📎×${idea.files.length} ` : ""}
-                            {idea.text
-                              ? idea.text.slice(0, 34)
-                              : (idea.files || []).length > 0
-                              ? idea.files[0]?.name || "文件草稿"
-                              : "图片草稿"}
-                          </button>
-                          {isSelectedRunning && (
-                            <button
-                              type="button"
-                              className="draft-chip-act"
-                              title="排入队列，本轮跑完自动发"
-                              onClick={() => onPushDraftToQueue(selectedItem.work_id, idea.id)}
-                            >
-                              ⏳
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="draft-chip-act del"
-                            title="删除草稿"
-                            onClick={() => onDeleteIdea(selectedItem.work_id, idea.id)}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {pendingImages.length > 0 && (
-                    <div className="composer-images-bar">
-                      {pendingImages.map((img) => (
-                        <div key={img.id} className="img-thumb-wrap">
-                          <img src={img.dataUrl} alt={img.name} />
-                          <button
-                            type="button"
-                            className="img-thumb-rm"
-                            onClick={() => setPendingImages((prev) => prev.filter((x) => x.id !== img.id))}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {(pendingFiles.length > 0 || uploadingFiles) && (
-                    <div className="composer-files-bar">
-                      {pendingFiles.map((f) => (
-                        <div key={f.id || f.url} className="file-chip" title={f.name}>
-                          <span className="file-chip-ico">{fileKindIcon(f.name, f.mime_type)}</span>
-                          <span className="file-chip-name">{f.name}</span>
-                          {f.size ? <span className="file-chip-size">{formatFileSize(f.size)}</span> : null}
-                          <button
-                            type="button"
-                            className="file-chip-rm"
-                            onClick={() => setPendingFiles((prev) => prev.filter((x) => (x.id || x.url) !== (f.id || f.url)))}
-                            aria-label={tr("移除文件", "Remove file")}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      ))}
-                      {uploadingFiles && (
-                        <span className="file-chip is-uploading">⏳ {tr("正在上传文件…", "Uploading…")}</span>
-                      )}
-                    </div>
-                  )}
-
-                  <textarea
-                    ref={promptInputRef}
-                    rows={3}
-                    value={promptText}
-                    onChange={(e) => setPromptText(e.target.value)}
-                    onPaste={handlePaste}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                        e.preventDefault();
-                        handleSend();
-                      }
-                    }}
-                    placeholder={
-                      isSelectedRunning
-                        ? tr("运行中，回车自动排队发…", "Running… Enter to queue")
-                        : tr("输入消息或拖入文件… (Enter 发送)", "Type a message or drop files… (Enter)")
-                    }
-                  />
-
-                  <div className="composer-foot">
-                    <div className="composer-opts">
-                      <select
-                        value={selectedItem.model || ""}
-                        onChange={(e) => onPatchMemory(selectedItem.work_id, { model: e.target.value })}
-                      >
-                        <option value="">{tr(`默认（跟随 ${eng === "codex" ? "Codex" : eng === "opencode" ? "OpenCode" : eng === "kiro" ? "Kiro" : "agy"} 设置）`, `Default (${eng})`)}</option>
-                        {selectedItem.model && !drawerModels.some((m) => m.id === selectedItem.model) && (
-                          <option value={selectedItem.model}>{selectedItem.model}</option>
-                        )}
-                        {drawerModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name}
-                          </option>
-                        ))}
-                      </select>
-                      <select
-                        value={selectedItem.mode || "auto"}
-                        onChange={(e) => onPatchMemory(selectedItem.work_id, { mode: e.target.value })}
-                      >
-                        {drawerModes.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name}
-                          </option>
-                        ))}
-                      </select>
-                      {(() => {
-                        const efforts = getEngineEfforts(snapshot, eng, selectedItem.model || "", selectedItem.worker);
-                        const curEff = selectedItem.reasoning_effort ?? selectedItem.memory?.reasoning_effort ?? "";
-                        if (!efforts.length && !curEff) return null;
-                        if (selectedItem.worker?.connected && !efforts.length && (selectedItem.worker?.available_models?.length || 0) > 0) return null;
-                        return (
-                          <select
-                            value={curEff}
-                            onChange={(e) => onPatchMemory(selectedItem.work_id, { reasoning_effort: e.target.value })}
-                            title={tr("思考强度 (Thought Level / Effort)", "Thinking Level / Reasoning Effort")}
-                          >
-                            <option value="">{tr("思考：默认", "Effort: Default")}</option>
-                            {curEff && !efforts.some((ef) => ef.id === curEff) && (
-                              <option value={curEff}>{tr(`思考：${curEff}`, `Effort: ${curEff}`)}</option>
-                            )}
-                            {efforts.map((ef) => (
-                              <option key={ef.id} value={ef.id}>
-                                {tr(`思考：${ef.name}`, `Effort: ${ef.name}`)}
-                              </option>
-                            ))}
-                          </select>
-                        );
-                      })()}
-                      <label className="inline-check">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(selectedItem.memory?.auto_approve ?? true)}
-                          onChange={(e) => onPatchMemory(selectedItem.work_id, { auto_approve: e.target.checked })}
-                        />
-                        <span>{tr("自动放行权限", "Auto-approve")}</span>
-                      </label>
-                    </div>
-                    <div className="composer-btns">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        multiple
-                        className="hidden"
-                        onChange={(e) => {
-                          handleAttachFiles(e.target.files);
-                          e.target.value = "";
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        disabled={uploadingFiles}
-                        onClick={() => fileInputRef.current?.click()}
-                        title={tr("上传图片或通用文件（表格 / PDF / Word / 代码 / 压缩包）", "Attach images or files (Excel / PDF / Word / code / zip)")}
-                      >
-                        {uploadingFiles ? "⏳" : "📎"} {tr("附件", "Attach")}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        disabled={uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
-                        onClick={async () => {
-                          if (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0) return;
-                          const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages, pendingFiles);
-                          if (ok !== false) {
-                            setPromptText("");
-                            setPendingImages([]);
-                            setPendingFiles([]);
-                          }
-                        }}
-                      >
-                        💡 {tr("存草稿", "Draft")}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        disabled={sending || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
-                        onClick={() => handleSend()}
-                      >
-                        {sending ? tr("发送中…", "Sending…") : isSelectedRunning ? tr("⏳ 排队发", "⏳ Queue") : tr("⚡ 发送", "⚡ Send")}
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                <DesktopSessionComposer
+                  key={selectedItem.work_id}
+                  selectedItem={selectedItem}
+                  snapshot={snapshot}
+                  opencodeModels={opencodeModels}
+                  predictionsState={predictionsState}
+                  handoffJobs={handoffJobs}
+                  draftRef={sessionDraftRef}
+                  focusTick={composerFocusTick}
+                  onSendPrompt={onSendPrompt}
+                  onQueuePrompt={onQueuePrompt}
+                  onAddIdea={onAddIdea}
+                  onPopDraft={onPopDraft}
+                  onPushDraftToQueue={onPushDraftToQueue}
+                  onRecallQueued={onRecallQueued}
+                  onDeleteIdea={onDeleteIdea}
+                  onPatchMemory={onPatchMemory}
+                  onHibernate={onHibernate}
+                  onOpenHandoff={onOpenHandoff}
+                  onRefreshPrediction={onRefreshPrediction}
+                  onStyleFeedback={onStyleFeedback}
+                  onUploadSessionFile={onUploadSessionFile}
+                  onBumpScrollBottom={handleBumpScrollBottom}
+                  toast={toast}
+                />
               )}
             </div>
           ) : (
@@ -1981,7 +2099,7 @@ export function DesktopApp({
                 item={selectedItem}
                 onSaveMemory={onPatchMemory}
                 onAddIdea={onAddIdea}
-                onPopDraft={handlePopDraftClick}
+                onPopDraft={handlePopDraftFromMemory}
                 onPushDraftToQueue={onPushDraftToQueue}
                 onRecallQueued={onRecallQueued}
                 onDeleteIdea={onDeleteIdea}
@@ -2169,141 +2287,18 @@ export function DesktopApp({
             />
           </div>
 
-          <form
-            className="chat-input-wrap"
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              if (e.dataTransfer?.files?.length) handleAddChatFiles(e.dataTransfer.files);
-            }}
-            onSubmit={(e) => {
-              e.preventDefault();
-              if ((!chatInput.trim() && chatAtts.length === 0) || chatUploading) return;
-              const txt = chatInput.trim();
-              const atts = chatAtts;
-              setChatInput("");
-              setChatAtts([]);
-              submitChatMessage(txt, atts);
-            }}
-          >
-            {chatQueue.length > 0 && (
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 4,
-                  marginBottom: 8,
-                  padding: "6px 10px",
-                  borderRadius: 8,
-                  background: "var(--bg-soft, rgba(255,255,255,0.04))",
-                  border: "1px solid var(--border)",
-                  fontSize: 12,
-                }}
-              >
-                <div className="muted-sm" style={{ fontWeight: 600 }}>
-                  ⏳ {tr(`已排队待顺延执行（${chatQueue.length}）`, `Queued next (${chatQueue.length})`)}
-                </div>
-                {chatQueue.map((q, idx) => (
-                  <div
-                    key={q.id}
-                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                  >
-                    <span
-                      style={{
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        minWidth: 0,
-                        flex: 1,
-                      }}
-                      title={q.content}
-                    >
-                      {idx + 1}. {q.content || (q.attachments?.length ? `[${q.attachments.length} 附件]` : "")}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost"
-                      onClick={() => onRemoveChatQueue?.(q.id)}
-                      title={tr("移出排队", "Remove from queue")}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-            <AssistantAttachmentsPreview
-              attachments={chatAtts}
-              onRemove={(id) => setChatAtts((prev) => prev.filter((a) => (a.id || a.url) !== id))}
-            />
-            <div className="chat-input-bar">
-              <input
-                ref={chatFileInputRef}
-                type="file"
-                multiple
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  handleAddChatFiles(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-              <button
-                type="button"
-                className="btn btn-ghost chat-attach-btn"
-                disabled={chatUploading}
-                onClick={() => chatFileInputRef.current?.click()}
-                title={undercover ? "上传图片、音频或文档/表格文件" : `发图片、音频或文档/表格给${brand.name}`}
-              >
-                {chatUploading ? "…" : "📎"}
-              </button>
-              <textarea
-                rows={2}
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                onPaste={(e) => {
-                  const files = Array.from(e.clipboardData?.files || []);
-                  if (files.length > 0) {
-                    e.preventDefault();
-                    handleAddChatFiles(files);
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                    e.preventDefault();
-                    if ((chatInput.trim() || chatAtts.length > 0) && !chatUploading) {
-                      const txt = chatInput.trim();
-                      const atts = chatAtts;
-                      setChatInput("");
-                      setChatAtts([]);
-                      submitChatMessage(txt, atts);
-                    }
-                  }
-                }}
-                placeholder={
-                  chatBusy
-                    ? tr("处理中，发送将自动排队…", "Busy — send to queue…")
-                    : undercover
-                    ? tr("输入指令或拖入文件…", "Type or drop files…")
-                    : tr("闲聊、发文件或直接吩咐…", "Chat, drop files, or assign…")
-                }
-              />
-              {chatBusy && (
-                <button type="button" className="btn btn-danger" onClick={onCancelChat} title={tr("停止当前生成/等待", "Stop generating")}>
-                  ⏹ {tr("停止", "Stop")}
-                </button>
-              )}
-              {(!chatBusy || chatInput.trim() || chatAtts.length > 0) && (
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
-                  title={chatBusy ? tr("加入排队，上一条完成后自动顺延执行", "Queue to run right after current turn") : tr("发送", "Send")}
-                >
-                  {chatBusy ? tr("⏳ 排队发", "⏳ Queue") : tr("发送", "Send")}
-                </button>
-              )}
-            </div>
-          </form>
+          <AssistantChatComposer
+            chatBusy={chatBusy}
+            chatQueue={chatQueue}
+            undercover={undercover}
+            brandName={brand.name}
+            draftRef={chatDraftRef}
+            onSendChat={submitChatMessage}
+            onCancelChat={onCancelChat}
+            onRemoveChatQueue={onRemoveChatQueue}
+            onUploadChatFile={onUploadChatFile}
+            toast={toast}
+          />
         </aside>
       )}
     </div>

@@ -2336,14 +2336,17 @@ export default function App() {
     window.location.href = appUrl("login");
   };
 
-  const handleCopyText = async (txt) => {
-    try {
-      await navigator.clipboard.writeText(txt);
-      toast("📋 已复制到剪贴板");
-    } catch (_) {
-      toast("复制失败", "warn");
-    }
-  };
+  const handleCopyText = useCallback(
+    async (txt) => {
+      try {
+        await navigator.clipboard.writeText(txt);
+        toast("📋 已复制到剪贴板");
+      } catch (_) {
+        toast("复制失败", "warn");
+      }
+    },
+    [toast]
+  );
 
   const openResultViewer = useCallback((path, comparePath = "", extraPaths = []) => {
     const clean = String(path || "").trim();
@@ -2356,35 +2359,53 @@ export default function App() {
     });
   }, []);
 
-  const openLocalSystem = async (url, reveal) => {
-    try {
-      const res = await api("/api/local/open", {
-        method: "POST",
-        body: JSON.stringify({ url, reveal }),
-      });
-      const loc = res.line ? `${res.name}:${res.line}` : res.name;
-      if (res.action === "remote_copy") {
-        try {
-          await navigator.clipboard.writeText(res.path || url);
-        } catch (_) {}
-        toast(`📋 远程模式：已复制路径 ${res.name}`);
-      } else if (res.action === "browser") toast(`🌐 已在浏览器打开 ${res.name}`);
-      else if (res.action === "vscode") toast(`📂 已在 VS Code 打开 ${loc}`);
-      else if (res.action === "explorer") toast(`📂 已在资源管理器定位 ${res.name}`);
-      else toast(`📂 已打开 ${loc}`);
-    } catch (err) {
-      toast(`无法打开链接：${err.message}`, "warn");
-    }
-  };
+  const openLocalSystem = useCallback(
+    async (url, reveal) => {
+      try {
+        const res = await api("/api/local/open", {
+          method: "POST",
+          body: JSON.stringify({ url, reveal }),
+        });
+        const loc = res.line ? `${res.name}:${res.line}` : res.name;
+        if (res.action === "remote_copy") {
+          try {
+            await navigator.clipboard.writeText(res.path || url);
+          } catch (_) {}
+          toast(`📋 远程模式：已复制路径 ${res.name}`);
+        } else if (res.action === "browser") toast(`🌐 已在浏览器打开 ${res.name}`);
+        else if (res.action === "vscode") toast(`📂 已在 VS Code 打开 ${loc}`);
+        else if (res.action === "explorer") toast(`📂 已在资源管理器定位 ${res.name}`);
+        else toast(`📂 已打开 ${loc}`);
+      } catch (err) {
+        toast(`无法打开链接：${err.message}`, "warn");
+      }
+    },
+    [toast]
+  );
 
-  const handleLocalLink = async (url, reveal) => {
-    // On mobile or remote access, open the built-in Graphics/Media/Gallery Viewer directly!
-    if (remoteMode || isMobile) {
-      openResultViewer(url);
-      return;
-    }
-    await openLocalSystem(url, reveal);
-  };
+  const handleLocalLink = useCallback(
+    async (url, reveal) => {
+      // On mobile or remote access, open the built-in Graphics/Media/Gallery Viewer directly!
+      if (remoteMode || isMobile) {
+        openResultViewer(url);
+        return;
+      }
+      await openLocalSystem(url, reveal);
+    },
+    [remoteMode, isMobile, openResultViewer, openLocalSystem]
+  );
+
+  const handleOpenHandoff = useCallback((it, opts = {}) => {
+    setHandoffModalState(
+      it
+        ? {
+            item: it,
+            targetEngine: opts?.targetEngine || "",
+            directFallback: Boolean(opts?.directFallback),
+          }
+        : null
+    );
+  }, []);
 
   const handleOpenSettings = async () => {
     setSettingsOpen(true);
@@ -2722,16 +2743,7 @@ export default function App() {
     forkingWorkId,
     onForkManaged: handleForkManaged,
     handoffJobs,
-    onOpenHandoff: (it, opts = {}) =>
-      setHandoffModalState(
-        it
-          ? {
-              item: it,
-              targetEngine: opts?.targetEngine || "",
-              directFallback: Boolean(opts?.directFallback),
-            }
-          : null
-      ),
+    onOpenHandoff: handleOpenHandoff,
     collabMap,
     joinedCollabRooms,
     chatgroupRooms,

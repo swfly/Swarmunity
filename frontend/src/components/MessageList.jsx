@@ -79,7 +79,7 @@ function extractResultPaths(rawText) {
   return out;
 }
 
-function ResultStrip({ items, onPreviewMedia }) {
+const ResultStrip = React.memo(function ResultStrip({ items, onPreviewMedia }) {
   const [hidden, setHidden] = useState({});
   const visible = items.filter((it) => !hidden[it.path]);
   if (visible.length === 0 || !onPreviewMedia) return null;
@@ -132,7 +132,7 @@ function ResultStrip({ items, onPreviewMedia }) {
       )}
     </div>
   );
-}
+});
 
 function shortToolLabel(raw, maxLen = 68) {
   const s = String(raw || "").replace(/\s+/g, " ").trim();
@@ -140,7 +140,7 @@ function shortToolLabel(raw, maxLen = 68) {
   return s.slice(0, maxLen - 1) + "…";
 }
 
-function ToolRow({ tool }) {
+const ToolRow = React.memo(function ToolRow({ tool }) {
   const [expanded, setExpanded] = useState(false);
   const full = String(tool.title || "").trim();
   const isLong = full.length > 90 || full.includes("\n");
@@ -157,9 +157,9 @@ function ToolRow({ tool }) {
       <span className="tool-row-text">{expanded ? full : shortToolLabel(full, 96)}</span>
     </div>
   );
-}
+});
 
-function ProgressLogItem({ text, idx }) {
+const ProgressLogItem = React.memo(function ProgressLogItem({ text, idx }) {
   const html = useMemo(() => renderMarkdown(text), [text]);
   return (
     <div className="msg-progress-item">
@@ -167,18 +167,77 @@ function ProgressLogItem({ text, idx }) {
       <div className="md-body msg-progress-md" dangerouslySetInnerHTML={{ __html: html }} />
     </div>
   );
+});
+
+function sameStringArray(a, b) {
+  if (a === b) return true;
+  const la = Array.isArray(a) ? a.length : 0;
+  const lb = Array.isArray(b) ? b.length : 0;
+  if (la !== lb) return false;
+  for (let i = 0; i < la; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
-export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
-  const { tr } = useI18n();
-  const rawProgress = Array.isArray(msg.progress_logs) ? msg.progress_logs.filter((s) => String(s || "").trim()) : [];
-  let effectiveText = String(msg.text || "");
-  let effectiveProgress = rawProgress;
-  // If turn finished with no separate tail text, promote the last progress entry to main text
-  if (!msg.streaming && !effectiveText.trim() && rawProgress.length > 0) {
-    effectiveText = rawProgress[rawProgress.length - 1];
-    effectiveProgress = rawProgress.slice(0, -1);
+function sameObjectArray(a, b, keys) {
+  if (a === b) return true;
+  const la = Array.isArray(a) ? a.length : 0;
+  const lb = Array.isArray(b) ? b.length : 0;
+  if (la !== lb) return false;
+  for (let i = 0; i < la; i++) {
+    const xa = a[i];
+    const xb = b[i];
+    if (xa === xb) continue;
+    if (!xa || !xb) return false;
+    for (let k = 0; k < keys.length; k++) {
+      const key = keys[k];
+      if (xa[key] !== xb[key]) return false;
+    }
   }
+  return true;
+}
+
+function areSingleMessagePropsEqual(prev, next) {
+  if (prev.onCopyText !== next.onCopyText || prev.onPreviewMedia !== next.onPreviewMedia) return false;
+  const a = prev.msg;
+  const b = next.msg;
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.id !== b.id ||
+    a.role !== b.role ||
+    a.text !== b.text ||
+    Boolean(a.streaming) !== Boolean(b.streaming) ||
+    a.created_at !== b.created_at ||
+    a.speaker !== b.speaker ||
+    a.to_mode !== b.to_mode ||
+    a.title !== b.title ||
+    a.detail !== b.detail ||
+    a.thinking !== b.thinking
+  ) {
+    return false;
+  }
+  if (!sameStringArray(a.progress_logs, b.progress_logs)) return false;
+  if (!sameObjectArray(a.tools, b.tools, ["id", "status", "title"])) return false;
+  if (!sameObjectArray(a.images, b.images, ["url", "dataUrl", "name"])) return false;
+  if (!sameObjectArray(a.files, b.files, ["id", "url", "name", "size", "mime_type"])) return false;
+  return true;
+}
+
+export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
+  const { tr } = useI18n();
+  const { effectiveText, effectiveProgress } = useMemo(() => {
+    const rawProgress = Array.isArray(msg.progress_logs) ? msg.progress_logs.filter((s) => String(s || "").trim()) : [];
+    let text = String(msg.text || "");
+    let progress = rawProgress;
+    // If turn finished with no separate tail text, promote the last progress entry to main text
+    if (!msg.streaming && !text.trim() && rawProgress.length > 0) {
+      text = rawProgress[rawProgress.length - 1];
+      progress = rawProgress.slice(0, -1);
+    }
+    return { effectiveText: text, effectiveProgress: progress };
+  }, [msg.text, msg.streaming, msg.progress_logs]);
 
   const html = useMemo(
     () => (msg.role === "assistant" && effectiveText ? renderMarkdown(effectiveText) : ""),
@@ -356,14 +415,14 @@ export function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
       </div>
     </div>
   );
-}
+}, areSingleMessagePropsEqual);
 
 const HISTORY_REVEAL_STEP = 6;
 const INITIAL_REVEALED_OLDER = 4;
 const AUTO_LOAD_TOP_THRESHOLD_PX = 160;
 const AUTO_LOAD_COOLDOWN_MS = 320;
 
-export function MessageList({
+export const MessageList = React.memo(function MessageList({
   messages,
   hasMoreOlder = false,
   totalMessages = 0,
@@ -689,4 +748,4 @@ export function MessageList({
       )}
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { appUrl, fileKindIcon, formatFileSize, getBrandAssets } from "../api";
 import { tr, useI18n } from "../i18n";
 import { renderInlineMd, renderMarkdown } from "../markdown";
@@ -22,7 +22,7 @@ function summarizeTools(tools, t = tr) {
   return t(`🛠 已执行 ${tools.length} 步工具`, `🛠 Ran ${tools.length} tool steps`);
 }
 
-export function AssistantAttachmentsPreview({ attachments, onRemove }) {
+export const AssistantAttachmentsPreview = React.memo(function AssistantAttachmentsPreview({ attachments, onRemove }) {
   const { tr } = useI18n();
   if (!attachments || attachments.length === 0) return null;
   return (
@@ -52,16 +52,69 @@ export function AssistantAttachmentsPreview({ attachments, onRemove }) {
       ))}
     </div>
   );
+});
+
+function sameObjectArray(a, b, keys) {
+  if (a === b) return true;
+  const la = Array.isArray(a) ? a.length : 0;
+  const lb = Array.isArray(b) ? b.length : 0;
+  if (la !== lb) return false;
+  if (la === 0) return true;
+  for (let i = 0; i < la; i++) {
+    const xa = a[i];
+    const xb = b[i];
+    if (xa === xb) continue;
+    if (!xa || !xb) return false;
+    for (let k = 0; k < keys.length; k++) {
+      const key = keys[k];
+      if (xa[key] !== xb[key]) return false;
+    }
+  }
+  return true;
 }
 
-function parseLegacyA2AHandoff(content) {
+function sameHandoff(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.kind === b.kind &&
+    a.action === b.action &&
+    a.peer_short === b.peer_short &&
+    a.peer === b.peer &&
+    a.instruction === b.instruction &&
+    a.preview === b.preview
+  );
+}
+
+function areAssistantMsgEqual(prevProps, nextProps) {
+  const a = prevProps.msg;
+  const b = nextProps.msg;
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.id !== b.id ||
+    a.role !== b.role ||
+    a.content !== b.content ||
+    Boolean(a.error) !== Boolean(b.error) ||
+    Boolean(a.streaming) !== Boolean(b.streaming)
+  ) {
+    return false;
+  }
+  if (!sameHandoff(a.handoff, b.handoff)) return false;
+  if (!sameObjectArray(a.attachments, b.attachments, ["id", "kind", "name", "url", "size", "mime_type"])) return false;
+  if (!sameObjectArray(a.tools, b.tools, ["id", "status", "title"])) return false;
+  if (!sameObjectArray(a.actions, b.actions, ["type", "label", "detail"])) return false;
+  return true;
+}
+
+function parseLegacyA2AHandoff(content, t = tr) {
   const s = String(content || "");
   if (s.startsWith("【主人指示：代发站内信")) {
     const peerM = s.match(/^- 目标节点：(.+)$/m);
     const instM = s.match(/^- 主人指示：(.+)$/m);
     const actM = s.match(/^- 动作类型：(.+)$/m);
     const peerRaw = (peerM?.[1] || "").trim();
-    const peerShort = peerRaw.split("@")[0] || peerRaw || tr("外部节点", "External Node");
+    const peerShort = peerRaw.split("@")[0] || peerRaw || t("外部节点", "External Node");
     return {
       kind: "a2a_instruct",
       action: (actM?.[1] || "").includes("回复") ? "reply" : "compose",
@@ -76,7 +129,7 @@ function parseLegacyA2AHandoff(content) {
   const instM = s.match(/^- 我的交代事项：(.+)$/m);
   const bodyM = s.match(/【最新来信[^\n]*】\n([\s\S]*?)(?:\n【最新来信|\n<\/EXTERNAL_PEER_MAIL>)/);
   const peerRaw = (peerM?.[1] || "").trim();
-  const peerShort = peerRaw.split("@")[0] || peerRaw || tr("外部节点", "External Node");
+  const peerShort = peerRaw.split("@")[0] || peerRaw || t("外部节点", "External Node");
   const inst = (instM?.[1] || "").trim();
   const isDefaultInst = inst.startsWith("请结合本机实际情况帮我处理这封外联来信");
   const preview = (bodyM?.[1] || "").replace(/\s+/g, " ").trim().slice(0, 110);
@@ -89,17 +142,23 @@ function parseLegacyA2AHandoff(content) {
   };
 }
 
-export function AssistantMessageBubble({ msg }) {
+export const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ msg }) {
   const { tr } = useI18n();
   const atts = msg.attachments || [];
   const tools = msg.tools || [];
-  const toolSummary = summarizeTools(tools, tr);
-  const handoff =
-    msg.role === "user"
-      ? msg.handoff && (msg.handoff.kind === "a2a_mail" || msg.handoff.kind === "a2a_instruct")
-        ? msg.handoff
-        : parseLegacyA2AHandoff(msg.content)
-      : null;
+  const toolSummary = useMemo(() => summarizeTools(tools, tr), [tools, tr]);
+  const handoff = useMemo(() => {
+    if (msg.role !== "user") return null;
+    if (msg.handoff && (msg.handoff.kind === "a2a_mail" || msg.handoff.kind === "a2a_instruct")) {
+      return msg.handoff;
+    }
+    return parseLegacyA2AHandoff(msg.content, tr);
+  }, [msg.role, msg.handoff, msg.content, tr]);
+  const hasHandoff = Boolean(handoff);
+  const renderedHtml = useMemo(() => {
+    if (hasHandoff || !msg.content) return "";
+    return msg.role === "assistant" ? renderMarkdown(msg.content) : renderInlineMd(msg.content);
+  }, [hasHandoff, msg.role, msg.content]);
   const handoffTitle =
     handoff?.kind === "a2a_instruct"
       ? handoff.action === "reply"
@@ -174,11 +233,11 @@ export function AssistantMessageBubble({ msg }) {
             <div className="chat-handoff-inst muted-sm">{tr("请查核后处理或汇报建议", "Please review and handle or suggest next steps")}</div>
           )}
         </div>
-      ) : msg.content ? (
+      ) : renderedHtml ? (
         msg.role === "assistant" ? (
-          <div className="md-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(msg.content) }} />
+          <div className="md-body" dangerouslySetInnerHTML={{ __html: renderedHtml }} />
         ) : (
-          <div dangerouslySetInnerHTML={{ __html: renderInlineMd(msg.content) }} />
+          <div dangerouslySetInnerHTML={{ __html: renderedHtml }} />
         )
       ) : null}
 
@@ -197,9 +256,9 @@ export function AssistantMessageBubble({ msg }) {
       )}
     </div>
   );
-}
+}, areAssistantMsgEqual);
 
-export function WatchersStrip({ watchers = [], onCancelWatcher, compact = false }) {
+export const WatchersStrip = React.memo(function WatchersStrip({ watchers = [], onCancelWatcher, compact = false }) {
   const { tr } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const list = Array.isArray(watchers) ? watchers : [];
@@ -266,9 +325,9 @@ export function WatchersStrip({ watchers = [], onCancelWatcher, compact = false 
       )}
     </div>
   );
-}
+});
 
-export function AssistantChatTimeline({
+export const AssistantChatTimeline = React.memo(function AssistantChatTimeline({
   messages,
   streamingMessage,
   running,
@@ -278,6 +337,31 @@ export function AssistantChatTimeline({
 }) {
   const { tr } = useI18n();
   const brand = getBrandAssets(undercover);
+  const { beforeStream, afterStream } = useMemo(() => {
+    const list = messages || [];
+    const streamTs = streamingMessage?.created_at ? Date.parse(streamingMessage.created_at) : NaN;
+    const before = [];
+    const after = [];
+    if ((running || streamingMessage) && !Number.isNaN(streamTs)) {
+      for (const m of list) {
+        const mt = m?.created_at ? Date.parse(m.created_at) : NaN;
+        if (!Number.isNaN(mt) && mt > streamTs) {
+          after.push(m);
+        } else {
+          before.push(m);
+        }
+      }
+    } else {
+      before.push(...list);
+    }
+    return { beforeStream: before, afterStream: after };
+  }, [messages, running, streamingMessage?.created_at]);
+
+  const streamingHtml = useMemo(
+    () => (streamingMessage?.content ? renderMarkdown(streamingMessage.content) : ""),
+    [streamingMessage?.content]
+  );
+
   const hasAny = (messages && messages.length > 0) || Boolean(streamingMessage) || running;
   if (!hasAny) {
     return (
@@ -296,23 +380,6 @@ export function AssistantChatTimeline({
     );
   }
 
-  const list = messages || [];
-  const streamTs = streamingMessage?.created_at ? Date.parse(streamingMessage.created_at) : NaN;
-  const beforeStream = [];
-  const afterStream = [];
-  if ((running || streamingMessage) && !Number.isNaN(streamTs)) {
-    for (const m of list) {
-      const mt = m?.created_at ? Date.parse(m.created_at) : NaN;
-      if (!Number.isNaN(mt) && mt > streamTs) {
-        afterStream.push(m);
-      } else {
-        beforeStream.push(m);
-      }
-    }
-  } else {
-    beforeStream.push(...list);
-  }
-
   return (
     <>
       {beforeStream.map((m, idx) => (
@@ -320,7 +387,7 @@ export function AssistantChatTimeline({
       ))}
       {(running || streamingMessage) && (
         <div className="chat-bubble assistant is-streaming">
-          {streamingMessage?.content ? (
+          {streamingHtml ? (
             <>
               {streamingMessage?.tools?.length > 0 && (
                 <div className="chat-streaming-status">
@@ -329,7 +396,7 @@ export function AssistantChatTimeline({
                     : statusDetail || summarizeTools(streamingMessage.tools, tr)}
                 </div>
               )}
-              <div className="md-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(streamingMessage.content) }} />
+              <div className="md-body" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
             </>
           ) : (
             <div className="chat-streaming-status">
@@ -345,4 +412,293 @@ export function AssistantChatTimeline({
       ))}
     </>
   );
-}
+});
+
+export const AssistantChatComposer = React.memo(function AssistantChatComposer({
+  mobile = false,
+  chatBusy = false,
+  chatQueue = [],
+  undercover = false,
+  brandName = "",
+  draftRef,
+  onSendChat,
+  onCancelChat,
+  onRemoveChatQueue,
+  onUploadChatFile,
+  toast,
+}) {
+  const { tr } = useI18n();
+  const [chatInput, setChatInput] = useState(() => draftRef?.current?.text || "");
+  const [chatAtts, setChatAtts] = useState(() => draftRef?.current?.atts || []);
+  const [chatUploading, setChatUploading] = useState(false);
+  const chatFileInputRef = useRef(null);
+
+  const updateChatInput = (val) => {
+    setChatInput(val);
+    if (draftRef?.current) draftRef.current.text = val;
+  };
+
+  const updateChatAtts = (updater) => {
+    setChatAtts((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      if (draftRef?.current) draftRef.current.atts = next;
+      return next;
+    });
+  };
+
+  const handleAddChatFiles = async (fileList) => {
+    const arr = Array.from(fileList || []);
+    if (!arr.length || !onUploadChatFile) return;
+    setChatUploading(true);
+    try {
+      let currentCount = chatAtts.length;
+      for (const f of arr) {
+        if (currentCount >= 4) {
+          toast?.("单条最多附带 4 个文件", "warn");
+          break;
+        }
+        const saved = await onUploadChatFile(f);
+        if (saved) {
+          currentCount += 1;
+          updateChatAtts((prev) => (prev.length >= 4 ? prev : [...prev, saved]));
+        }
+      }
+    } finally {
+      setChatUploading(false);
+    }
+  };
+
+  const submitCurrent = () => {
+    if ((!chatInput.trim() && chatAtts.length === 0) || chatUploading) return;
+    const txt = chatInput.trim();
+    const atts = chatAtts;
+    updateChatInput("");
+    updateChatAtts([]);
+    onSendChat?.(txt, atts);
+  };
+
+  if (mobile) {
+    return (
+      <form
+        className="m-composer"
+        style={{ paddingBottom: "calc(64px + env(safe-area-inset-bottom))" }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          submitCurrent();
+        }}
+      >
+        {chatQueue.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+              marginBottom: 6,
+              padding: "6px 10px",
+              borderRadius: 8,
+              background: "var(--bg-soft, rgba(255,255,255,0.04))",
+              border: "1px solid var(--border)",
+              fontSize: 12,
+            }}
+          >
+            <div className="muted-sm" style={{ fontWeight: 600 }}>
+              ⏳ {tr(`排队待顺延（${chatQueue.length}）`, `Queued (${chatQueue.length})`)}
+            </div>
+            {chatQueue.map((q, idx) => (
+              <div
+                key={q.id}
+                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+              >
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
+                  {idx + 1}. {q.content || (q.attachments?.length ? `[${q.attachments.length} 附件]` : "")}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => onRemoveChatQueue?.(q.id)}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <AssistantAttachmentsPreview
+          attachments={chatAtts}
+          onRemove={(id) => updateChatAtts((prev) => prev.filter((a) => (a.id || a.url) !== id))}
+        />
+        <div className="m-composer-row">
+          <input
+            ref={chatFileInputRef}
+            type="file"
+            multiple
+            style={{ display: "none" }}
+            onChange={(e) => {
+              handleAddChatFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            className="m-icon-btn"
+            disabled={chatUploading}
+            onClick={() => chatFileInputRef.current?.click()}
+            title="上传图片、音频或文档/表格"
+            aria-label="上传图片、音频或文件"
+          >
+            {chatUploading ? "…" : "📎"}
+          </button>
+          <textarea
+            className="m-input"
+            rows={1}
+            value={chatInput}
+            onChange={(e) => updateChatInput(e.target.value)}
+            placeholder={chatBusy ? tr("处理中，发送排队…", "Busy, will queue…") : tr("发消息或文件…", "Message or files…")}
+          />
+          {chatBusy && (
+            <button type="button" className="btn btn-danger m-send-btn" onClick={onCancelChat} title="停止当前生成/等待">
+              ⏹
+            </button>
+          )}
+          {(!chatBusy || chatInput.trim() || chatAtts.length > 0) && (
+            <button
+              type="submit"
+              className="btn btn-primary m-send-btn"
+              disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
+              title={chatBusy ? "加入排队，上一条完成后自动顺延执行" : "发送"}
+            >
+              {chatBusy ? tr("排队", "Queue") : tr("发送", "Send")}
+            </button>
+          )}
+        </div>
+      </form>
+    );
+  }
+
+  return (
+    <form
+      className="chat-input-wrap"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        if (e.dataTransfer?.files?.length) handleAddChatFiles(e.dataTransfer.files);
+      }}
+      onSubmit={(e) => {
+        e.preventDefault();
+        submitCurrent();
+      }}
+    >
+      {chatQueue.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            marginBottom: 8,
+            padding: "6px 10px",
+            borderRadius: 8,
+            background: "var(--bg-soft, rgba(255,255,255,0.04))",
+            border: "1px solid var(--border)",
+            fontSize: 12,
+          }}
+        >
+          <div className="muted-sm" style={{ fontWeight: 600 }}>
+            ⏳ {tr(`已排队待顺延执行（${chatQueue.length}）`, `Queued next (${chatQueue.length})`)}
+          </div>
+          {chatQueue.map((q, idx) => (
+            <div
+              key={q.id}
+              style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+            >
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  minWidth: 0,
+                  flex: 1,
+                }}
+                title={q.content}
+              >
+                {idx + 1}. {q.content || (q.attachments?.length ? `[${q.attachments.length} 附件]` : "")}
+              </span>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => onRemoveChatQueue?.(q.id)}
+                title={tr("移出排队", "Remove from queue")}
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <AssistantAttachmentsPreview
+        attachments={chatAtts}
+        onRemove={(id) => updateChatAtts((prev) => prev.filter((a) => (a.id || a.url) !== id))}
+      />
+      <div className="chat-input-bar">
+        <input
+          ref={chatFileInputRef}
+          type="file"
+          multiple
+          style={{ display: "none" }}
+          onChange={(e) => {
+            handleAddChatFiles(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        <button
+          type="button"
+          className="btn btn-ghost chat-attach-btn"
+          disabled={chatUploading}
+          onClick={() => chatFileInputRef.current?.click()}
+          title={undercover ? "上传图片、音频或文档/表格文件" : `发图片、音频或文档/表格给${brandName}`}
+        >
+          {chatUploading ? "…" : "📎"}
+        </button>
+        <textarea
+          rows={2}
+          value={chatInput}
+          onChange={(e) => updateChatInput(e.target.value)}
+          onPaste={(e) => {
+            const files = Array.from(e.clipboardData?.files || []);
+            if (files.length > 0) {
+              e.preventDefault();
+              handleAddChatFiles(files);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+              e.preventDefault();
+              submitCurrent();
+            }
+          }}
+          placeholder={
+            chatBusy
+              ? tr("处理中，发送将自动排队…", "Busy — send to queue…")
+              : undercover
+              ? tr("输入指令或拖入文件…", "Type or drop files…")
+              : tr("闲聊、发文件或直接吩咐…", "Chat, drop files, or assign…")
+          }
+        />
+        {chatBusy && (
+          <button type="button" className="btn btn-danger" onClick={onCancelChat} title={tr("停止当前生成/等待", "Stop generating")}>
+            ⏹ {tr("停止", "Stop")}
+          </button>
+        )}
+        {(!chatBusy || chatInput.trim() || chatAtts.length > 0) && (
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
+            title={chatBusy ? tr("加入排队，上一条完成后自动顺延执行", "Queue to run right after current turn") : tr("发送", "Send")}
+          >
+            {chatBusy ? tr("⏳ 排队发", "⏳ Queue") : tr("发送", "Send")}
+          </button>
+        )}
+      </div>
+    </form>
+  );
+});
