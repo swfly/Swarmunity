@@ -144,7 +144,7 @@ function removeCustomUiStyles() {
   });
 }
 
-function waitLinkLoaded(linkEl, timeoutMs = 250) {
+function waitLinkLoaded(linkEl, timeoutMs = 1000) {
   if (!linkEl || linkEl.sheet) return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
@@ -216,7 +216,21 @@ export function preloadCustomUi() {
 
   _preloadPromise = (async () => {
     try {
-      const res = await fetch(appUrl("/api/custom-ui/manifest"), { cache: "no-store" });
+      let res = null;
+      if (typeof window !== "undefined" && window.__SW_CU_MF_P__) {
+        const earlyPromise = window.__SW_CU_MF_P__;
+        try {
+          delete window.__SW_CU_MF_P__;
+        } catch (_) {}
+        try {
+          res = await earlyPromise;
+        } catch (_) {
+          res = null;
+        }
+      }
+      if (!res) {
+        res = await fetch(appUrl("/api/custom-ui/manifest"), { cache: "no-store" });
+      }
       if (!res.ok) {
         _preloadState = { done: true, mod: null, loadError: "", manifest: null, cleanupFn: null };
         clearCustomUiPending();

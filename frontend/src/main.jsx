@@ -20,7 +20,7 @@ async function bootstrap() {
     // Only wait briefly before first mount when user already has an enabled custom_ui cached.
     // Users without custom_ui (or in ?safe=1) mount synchronously with 0ms added latency.
     if (hasCachedCustomUi()) {
-      await Promise.race([preload, new Promise((resolve) => setTimeout(resolve, 450))]);
+      await Promise.race([preload, new Promise((resolve) => setTimeout(resolve, 1200))]);
     }
   } else {
     clearCustomUiPending();
