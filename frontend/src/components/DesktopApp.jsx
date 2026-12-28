@@ -30,6 +30,7 @@ import { useBackdropClose } from "../hooks/useBackdropClose";
 import { AskQuestionCard, extractPendingAskQuestions } from "./AskQuestionCard";
 import { AssistantChatComposer, AssistantChatTimeline, WatchersStrip } from "./AssistantChatBody";
 import { MessageList } from "./MessageList";
+import { ActivityText } from "./ActivityText";
 import { PredictionBar } from "./PredictionBar";
 import { SessionMemoryPanel } from "./SessionMemoryPanel";
 
@@ -487,6 +488,27 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
       {(selectedItem.state === "error" ||
         (w && (w.status === "running" || w.status === "waiting_permission" || w.status === "error"))) && (() => {
         const isErr = selectedItem.state === "error" || w?.status === "error";
+        // Match the specific tool event, including out-of-order completions.
+        const status = w?.status_detail || "";
+        const toolStatus = status.match(/^(调用工具|执行工具)[:：]\s*([\s\S]+)/);
+        if (!isErr && w?.status === "running" && toolStatus) {
+          const [, label, preview] = toolStatus;
+          const legacy = eng === "codex" && !("status_tool_id" in w);
+          const tools = legacy ? w.streaming_message?.tools || [] : [];
+          const match = [...tools].reverse().find((t) => t.title?.startsWith(preview));
+          return (
+            <ActivityText
+              key={w.status_tool_id || status}
+              className="composer-live-status"
+              label={label}
+              text={match?.title || preview}
+              workId={selectedItem.work_id}
+              toolId={w.status_tool_id}
+              partial={legacy && preview.length >= 60}
+            />
+          );
+        }
+
         return (
           <div className={`composer-live-status ${isErr ? "error has-action" : ""}`}>
             <span className="composer-live-status-text">
@@ -2155,6 +2177,7 @@ export function DesktopApp({
                 </div>
               ) : (
                 <MessageList
+                  workId={selectedItem.work_id}
                   messages={sessionDetail?.messages || EMPTY_MESSAGES}
                   hasMoreOlder={Boolean(sessionDetail?.has_more)}
                   totalMessages={Number(sessionDetail?.total_messages || 0)}

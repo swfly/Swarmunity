@@ -6,6 +6,8 @@ import { useI18n } from "../i18n";
 import { PluginErrorBoundary } from "../plugins";
 import { SingleMessage } from "./MessageList";
 
+const NEW_CODEX_MODE = "workspace-write";
+
 export function NewSessionModal({
   open,
   initialTab = "fresh",
@@ -77,6 +79,7 @@ export function NewSessionModal({
     setGroupAllowed("");
     setGroupJoinLink("");
     setGroupBusy(false);
+
     // Silently preload home dir & recent folders so cwd is optional (never blocks non-technical users)
     api("/api/fs/dirs")
       .then((d) => setDirData((prev) => (prev.current ? prev : d)))
@@ -89,7 +92,11 @@ export function NewSessionModal({
       const nextEng = prefill.engine || "agy";
       setEngine(nextEng);
       setModel(prefill.model || "");
-      setMode(prefill.mode || (nextEng === "opencode" ? "build" : nextEng === "kiro" ? "vibe" : "auto"));
+      // Same-directory sessions must not inherit unrestricted Codex access.
+      const defaults = { opencode: "build", kiro: "vibe" };
+      const mode = prefill.mode || defaults[nextEng] || "auto";
+      setMode(nextEng === "codex" ? NEW_CODEX_MODE : mode);
+
       setEffort(prefill.reasoning_effort || "");
       setShowAdvanced(Boolean(prefill.engine && prefill.engine !== "agy"));
     } else {
@@ -97,7 +104,7 @@ export function NewSessionModal({
       setProject("");
       setPrompt("");
       setModel("");
-      setMode("auto");
+      setMode(engine === "codex" ? NEW_CODEX_MODE : "auto");
       setEffort("");
       setShowAdvanced(false);
     }
@@ -566,7 +573,7 @@ export function NewSessionModal({
                     onClick={() => {
                       setEngine("codex");
                       setModel("");
-                      setMode("auto");
+                      setMode(NEW_CODEX_MODE);
                       setEffort("");
                     }}
                   >

@@ -27,6 +27,10 @@ class ChatMessage(BaseModel):
     files: list[dict[str, Any]] = Field(default_factory=list)  # [{id, kind, url, name, mime_type, size}]
     thinking: str = ""
     tools: list[dict[str, Any]] = Field(default_factory=list)
+    # Keep full commands out of snapshots, transcripts and shared previews.
+    tool_details: dict[str, str] = Field(
+        default_factory=dict, exclude=True, repr=False
+    )
     created_at: str = ""
     streaming: bool = False
 
@@ -77,6 +81,7 @@ class SwarmWorkerState(BaseModel):
     connected: bool = False
     status: Literal["idle", "running", "waiting_permission", "error", "hibernated"] = "hibernated"
     status_detail: str = ""
+    status_tool_id: str | None = None
     auto_approve: bool = True
     auto_queue_ideas: bool = False
     guest_readonly: bool = False

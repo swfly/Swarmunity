@@ -3668,16 +3668,20 @@ async def sse_set_watch(body: SSEWatchReq):
 async def sse_multiplex(request: Request, delta: bool = True, client_id: str = ""):
     stop_evt = asyncio.Event()
     wake_evt = asyncio.Event()
-    _sse_watch_wakers.add(wake_evt)
     passthrough_q: asyncio.Queue[str] = asyncio.Queue(maxsize=16)
     latest_raw_holder: dict[str, Any] = {"snap": None, "seq": 0}
 
     async def pump_daemon_sse() -> None:
+        # Monitoring streams must not keep the browser's writers alive.
         base = _get_daemon_url()
+        url = f'{base}/api/events'
+        if client_id.strip():
+            url += '?dashboard=1'
+
         while not stop_evt.is_set():
             try:
                 async with httpx.AsyncClient(timeout=None, trust_env=False) as stream_client:
-                    async with stream_client.stream("GET", f"{base}/api/events") as resp:
+                    async with stream_client.stream('GET', url) as resp:
                         buf: list[str] = []
                         async for line in resp.aiter_lines():
                             if stop_evt.is_set():
@@ -3726,9 +3730,11 @@ async def sse_multiplex(request: Request, delta: bool = True, client_id: str = "
                 wake_evt.set()
                 await asyncio.sleep(2.0)
 
-    t_daemon = asyncio.create_task(pump_daemon_sse())
-
     async def gen():
+        # A response cancelled before its first byte must not leak a page.
+        _sse_watch_wakers.add(wake_evt)
+        t_daemon = asyncio.create_task(pump_daemon_sse())
+
         last_keepalive = time.monotonic()
         last_sent_slim: dict[str, Any] | None = None
         last_push_mono = 0.0
@@ -4438,7 +4444,10 @@ async def proxy_to_daemon(request: Request, path: str):
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"代理到守护进程失败：{exc}") from exc
 
+    # Keep private on-demand details out of browser and relay caches.
     resp_headers = {}
+    if upstream.headers.get('cache-control') == 'no-store':
+        resp_headers['Cache-Control'] = 'no-store'
     ct = upstream.headers.get("content-type")
     if ct:
         resp_headers["content-type"] = ct

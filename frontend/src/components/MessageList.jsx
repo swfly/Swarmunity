@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon, fileTypeIconName } from "./Icons";
+import { ActivityText } from "./ActivityText";
 import { appUrl, fileKindIcon, fmtRelative, formatFileSize } from "../api";
 import { useI18n } from "../i18n";
 import { renderMarkdown } from "../markdown";
@@ -141,12 +142,27 @@ function shortToolLabel(raw, maxLen = 68) {
   return s.slice(0, maxLen - 1) + "…";
 }
 
-const ToolRow = React.memo(function ToolRow({ tool }) {
+const ToolRow = React.memo(function ToolRow({ tool, workId }) {
+  const { tr } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const full = String(tool.title || "").trim();
   const isLong = full.length > 90 || full.includes("\n");
   const icoName = tool.status === "completed" ? "check" : tool.status === "failed" ? "close" : "bolt";
   const stCls = tool.status === "in_progress" ? "running" : tool.status === "failed" ? "failed" : "";
+
+  // The complete command is available only in the managed conversation.
+  if (tool.has_detail && workId) {
+    return (
+      <ActivityText
+        className={`tool-row ${stCls}`}
+        label={tr("工具详情", "Tool details")}
+        text={full}
+        icon={icoName}
+        workId={workId}
+        toolId={tool.id}
+      />
+    );
+  }
 
   return (
     <div
@@ -200,6 +216,7 @@ function sameObjectArray(a, b, keys) {
 }
 
 function areSingleMessagePropsEqual(prev, next) {
+  if (prev.workId !== next.workId) return false;
   if (prev.onCopyText !== next.onCopyText || prev.onPreviewMedia !== next.onPreviewMedia) return false;
   const a = prev.msg;
   const b = next.msg;
@@ -220,13 +237,13 @@ function areSingleMessagePropsEqual(prev, next) {
     return false;
   }
   if (!sameStringArray(a.progress_logs, b.progress_logs)) return false;
-  if (!sameObjectArray(a.tools, b.tools, ["id", "status", "title"])) return false;
+  if (!sameObjectArray(a.tools, b.tools, ["id", "status", "title", "has_detail"])) return false;
   if (!sameObjectArray(a.images, b.images, ["url", "dataUrl", "name"])) return false;
   if (!sameObjectArray(a.files, b.files, ["id", "url", "name", "size", "mime_type"])) return false;
   return true;
 }
 
-export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText, onPreviewMedia }) {
+export const SingleMessage = React.memo(function SingleMessage({ msg, workId, onCopyText, onPreviewMedia }) {
   const { tr } = useI18n();
   const { effectiveText, effectiveProgress } = useMemo(() => {
     const rawProgress = Array.isArray(msg.progress_logs) ? msg.progress_logs.filter((s) => String(s || "").trim()) : [];
@@ -351,7 +368,8 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
   const runningTool = [...tools].reverse().find((t) => t.status === "in_progress");
   const failedCount = tools.filter((t) => t.status === "failed").length;
   const doneCount = tools.filter((t) => t.status === "completed").length;
-  const latestProgressPreview = effectiveProgress.length > 0 ? shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 56) : "";
+  const latestProgress = effectiveProgress[effectiveProgress.length - 1] || "";
+  const latestProgressPreview = shortToolLabel(latestProgress, 56);
 
   return (
     <div className="msg-row assistant">
@@ -394,7 +412,7 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
             </summary>
             <div className="msg-tools-list">
               {tools.map((t, idx) => (
-                <ToolRow key={t.id || idx} tool={t} />
+                <ToolRow key={t.id || idx} tool={t} workId={workId} />
               ))}
             </div>
           </details>
@@ -419,11 +437,18 @@ export const SingleMessage = React.memo(function SingleMessage({ msg, onCopyText
         ) : null}
         {effectiveText ? (
           <div className="md-body" dangerouslySetInnerHTML={{ __html: html }} />
+        ) : msg.streaming && latestProgress ? (
+          <ActivityText
+            key={latestProgress}
+            className="streaming-dots"
+            label={tr("最新进展", "Latest")}
+            text={latestProgress}
+            workId={workId}
+            messageId={msg.id}
+          />
         ) : msg.streaming ? (
           <div className="streaming-dots">
-            {effectiveProgress.length > 0
-              ? <><Icon name="bolt" size={13} /> {tr(`最新进展：${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`, `Latest: ${shortToolLabel(effectiveProgress[effectiveProgress.length - 1], 110)}`)}</>
-              : <><Icon name="bolt" size={13} /> {tr("正在思考并生成回复…", "Thinking and generating reply…")}</>}
+            <Icon name="bolt" size={13} /> {tr("正在思考并生成回复…", "Thinking and generating reply…")}
           </div>
         ) : null}
         {resultItems.length > 0 && <ResultStrip items={resultItems} onPreviewMedia={onPreviewMedia} />}
@@ -439,6 +464,7 @@ const AUTO_LOAD_COOLDOWN_MS = 320;
 
 export const MessageList = React.memo(function MessageList({
   messages,
+  workId,
   hasMoreOlder = false,
   totalMessages = 0,
   loadingOlder = false,
@@ -752,12 +778,13 @@ export const MessageList = React.memo(function MessageList({
             <SingleMessage
               key={m.id || `old-${m.created_at || ""}-${m.role}-${visibleOlderMsgs.length - idx}`}
               msg={m}
+              workId={workId}
               onCopyText={onCopyText}
               onPreviewMedia={onPreviewMedia}
             />
           ))}
           {latestMsgs.map((m, idx) => (
-            <SingleMessage key={m.id || `cur-${idx}`} msg={m} onCopyText={onCopyText} onPreviewMedia={onPreviewMedia} />
+            <SingleMessage key={m.id || `cur-${idx}`} msg={m} workId={workId} onCopyText={onCopyText} onPreviewMedia={onPreviewMedia} />
           ))}
         </div>
       )}

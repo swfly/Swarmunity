@@ -1083,6 +1083,7 @@ export function MobileApp({
           </div>
         ) : (
           <MessageList
+            workId={selectedItem.work_id}
             messages={sessionDetail?.messages || EMPTY_MESSAGES}
             hasMoreOlder={Boolean(sessionDetail?.has_more)}
             totalMessages={Number(sessionDetail?.total_messages || 0)}

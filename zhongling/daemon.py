@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .codex_backend import CodexSwarmBackend
-from .group_turns import GroupTurnRequest, GroupTurns, local_turn_transport
+from .group_turns import GroupTurnRequest, GroupTurns, WorkerBusy, local_turn_transport
 from .config import DAEMON_HOST, DAEMON_PORT, DATA_DIR, ensure_data_dirs, image_ext_for_mime, sniff_image_mime
 from .media_viewer import RangeNotSatisfiableError, read_raw_media_range
 from .models import DashboardSnapshot, ManagedWorkSnapshot, WorkState
@@ -50,6 +50,7 @@ from .uploads import (
 
 AWAKE_SNAPSHOT_FILE = DATA_DIR / "last_awake_sessions.json"
 MAX_AUTO_WAKE_SESSIONS = 24
+DASHBOARD_GRACE_SECONDS = 5.0
 
 
 def _utc_now_iso() -> str:
@@ -209,6 +210,10 @@ class DaemonRuntime:
         self.group_turns = GroupTurns()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.subscribers: set[asyncio.Queue[str]] = set()
+        self._dashboards = 0
+        self._away: threading.Event | None = None
+        self._return_after = 0.0
+        self._return_task: asyncio.Task[None] | None = None
         self.recent_alerts: list[dict[str, Any]] = []
         self._last_broadcast_mono: float = 0.0
         self._last_broadcast_digest: str = ""
@@ -556,7 +561,71 @@ class DaemonRuntime:
             self.subscribers.discard(q)
         return snap
 
+    def dashboard_opened(self):
+        """
+        Register one live browser stream, including mobile and relay clients.
+
+        :return: None
+        """
+        # Each stream has its own lifetime, even if two tabs share a client ID.
+        self._dashboards += 1
+        if self._away is not None:
+            self._away.set()
+            self._away = None
+
+    def dashboard_closed(self):
+        """
+        Schedule handback only after the last browser stream closes.
+
+        :return: None
+        """
+        # Cancelling a to_thread task alone cannot stop an in-flight batch.
+        self._dashboards -= 1
+        if not self._dashboards and not self.shutting_down:
+            self._return_after = time.monotonic() + DASHBOARD_GRACE_SECONDS
+            self._away = threading.Event()
+            self._schedule_handback()
+
+    def _schedule_handback(self):
+        """
+        Coalesce disconnects and late worker completions on the event loop.
+
+        :return: None
+        """
+        # Re-arm for late thread/start replies after a previous pass finished.
+        if self.shutting_down or self._away is None:
+            return
+        if self._return_task is not None and not self._return_task.done():
+            return
+        self._return_task = asyncio.create_task(self._return_codex())
+
+    async def _return_codex(self):
+        """
+        Give reloads a grace period and leave ongoing work uninterrupted.
+
+        :return: None
+        """
+        # A reconnect invalidates the old batch even if its thread is running.
+        while self._away is not None and not self.shutting_down:
+            token = self._away
+            delay = self._return_after - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if token.is_set():
+                continue
+
+            # Release idle workers first and retry busy ones after completion.
+            while not token.is_set() and not self.shutting_down:
+                release = self.codex.release_idle_workers
+                pending = await asyncio.to_thread(release, token)
+                if not pending:
+                    break
+                await asyncio.sleep(1)
+            if self._away is token:
+                break
+
     def _schedule_broadcast_on_loop(self) -> None:
+        self._schedule_handback()
         if self._broadcast_timer is not None:
             return
         elapsed = time.monotonic() - self._last_broadcast_mono
@@ -580,7 +649,9 @@ class DaemonRuntime:
         self.opencode.refresh_models_async()
         auto_wake = os.environ.get("SWARMUNITY_AUTO_WAKE", "1").strip().lower() not in ("0", "false", "no", "off")
         if auto_wake:
-            targets = self.load_awake_snapshot()
+            # A service restart must never reclaim a returned desktop thread.
+            saved = self.load_awake_snapshot()
+            targets = [wid for wid in saved if not self.is_codex(wid)]
             if targets:
                 self._restoring_awake = True
                 self._restore_pending = list(targets)
@@ -588,6 +659,12 @@ class DaemonRuntime:
 
     async def stop(self) -> None:
         self.shutting_down = True
+        if self._away is not None:
+            self._away.set()
+        if self._return_task is not None:
+            self._return_task.cancel()
+            await asyncio.gather(self._return_task, return_exceptions=True)
+
         self.save_awake_snapshot(force=True, include_pending=True)
         if self._restore_task is not None and not self._restore_task.done():
             self._restore_task.cancel()
@@ -596,8 +673,8 @@ class DaemonRuntime:
             except (asyncio.CancelledError, Exception):
                 pass
         self._restore_task = None
-        await asyncio.to_thread(self.swarm.shutdown)
         await asyncio.to_thread(self.codex.shutdown)
+        await asyncio.to_thread(self.swarm.shutdown)
         await asyncio.to_thread(self.opencode.shutdown)
         await asyncio.to_thread(self.kiro.shutdown)
 
@@ -658,8 +735,8 @@ async def daemon_shutdown():
         def _exit_soon() -> None:
             time.sleep(0.25)
             for fn in (
-                daemon_runtime.swarm.shutdown,
                 daemon_runtime.codex.shutdown,
+                daemon_runtime.swarm.shutdown,
                 daemon_runtime.opencode.shutdown,
                 daemon_runtime.kiro.shutdown,
             ):
@@ -680,11 +757,15 @@ async def get_snapshot():
 
 
 @app.get("/api/events")
-async def sse_events(request: Request):
+async def sse_events(request: Request, dashboard: bool = False):
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
-    daemon_runtime.subscribers.add(queue)
 
     async def gen():
+        # Register only when the response stream actually starts.
+        daemon_runtime.subscribers.add(queue)
+        if dashboard:
+            daemon_runtime.dashboard_opened()
+
         try:
             snap = await asyncio.to_thread(daemon_runtime.build_snapshot)
             yield f"event: snapshot\ndata: {json.dumps(snap.model_dump(), ensure_ascii=False, separators=(',', ':'))}\n\n"
@@ -698,6 +779,8 @@ async def sse_events(request: Request):
                     yield ": keepalive\n\n"
         finally:
             daemon_runtime.subscribers.discard(queue)
+            if dashboard:
+                daemon_runtime.dashboard_closed()
 
     return StreamingResponse(
         gen(),
@@ -1067,6 +1150,27 @@ async def delete_session_permanently(session_id: str, engine: str = ""):
     return res
 
 
+@app.get('/api/managed/{work_id}/tool-detail')
+async def get_managed_tool_detail(work_id: str, tool_id: str):
+    """
+    Return just the selected tool text for a managed Codex session.
+
+    :param work_id: str, managed session identifier, e.g. 'session-a'
+    :param tool_id: str, Codex tool call identifier, e.g. 'call_123'
+
+    :return: JSONResponse, uncached text for the expanded row
+    """
+    # No arbitrary thread reads or unscoped searches across workers.
+    detail = None
+    if daemon_runtime.is_codex(work_id):
+        detail = daemon_runtime.codex.get_tool_detail(work_id, tool_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail='工具详情已不可用')
+
+    headers = {'Cache-Control': 'no-store'}
+    return JSONResponse({'text': detail}, headers=headers)
+
+
 @app.get("/api/managed/{work_id}/messages")
 async def get_managed_messages(work_id: str, limit: int = 0):
     rec = daemon_runtime.store.get(work_id)
@@ -1233,6 +1337,8 @@ async def wake_managed(work_id: str):
     try:
         backend = daemon_runtime.backend_for(work_id)
         st = await asyncio.to_thread(backend.wake_worker, work_id)
+    except WorkerBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
