@@ -1,3 +1,4 @@
+import { useChatTools } from "./ChatTools";
 import CodexOptions from './CodexOptions';
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Icon, fileTypeIconName } from "./Icons";
@@ -38,7 +39,7 @@ import { formatUsagePillText, formatUsagePillTitle } from "./UsageModal";
 
 const EMPTY_MESSAGES = [];
 
-const MobileSessionComposer = React.memo(function MobileSessionComposer({
+export const MobileSessionComposer = React.memo(function MobileSessionComposer({
   selectedItem,
   sessionMessages,
   snapshot,
@@ -91,7 +92,11 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
     onConsumeRollbackPrefill?.();
   }, [rollbackPrefill, selectedItem.work_id, onConsumeRollbackPrefill]);
 
+  const promptInputRef = useRef(null);
+  const side = useChatTools(`work:${selectedItem.work_id}`, selectedItem.title, promptInputRef, setPromptText, promptText);
+
   const forceVisible =
+    side.open ||
     composerFocused ||
     Boolean(promptText.trim()) ||
     pendingImages.length > 0 ||
@@ -160,6 +165,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
   const handleSendSession = async (overrideText = null, forcedOutcome = null) => {
     if (!selectedItem || sending || uploadingFiles) return;
     const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
+    if (side.route(finalPrompt, overrideText !== null)) return;
     if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
     const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
     const curPred = predictionsState?.predictions?.[selectedItem.work_id];
@@ -474,7 +480,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
             <button
               type="button"
               className="m-save-draft-pill"
-              disabled={uploadingFiles}
+              disabled={Boolean(side.label) || uploadingFiles}
               onClick={async () => {
                 const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages, pendingFiles);
                 if (ok !== false) {
@@ -625,14 +631,18 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
         >
           <Icon name={uploadingFiles ? "hourglass" : "paperclip"} size={15} />
         </button>
+        {side.toggle}{side.tools}
         <textarea
+          ref={promptInputRef}
+          onSelect={side.remember}
+          onInput={side.remember}
           className="m-input"
           rows={1}
           value={promptText}
           onFocus={() => setComposerFocused(true)}
           onBlur={() => setComposerFocused(false)}
           onChange={(e) => setPromptText(e.target.value)}
-          placeholder={isRun ? tr("运行中，发送排队…", "Running, will queue…") : tr("发消息或文件…", "Message or files…")}
+          placeholder={isRun ? tr("排队或 /side 旁聊", "Queue or /side") : tr("消息、文件或 /side", "Message, files or /side")}
         />
         <button
           type="button"
@@ -648,7 +658,7 @@ const MobileSessionComposer = React.memo(function MobileSessionComposer({
           disabled={sending || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
           onClick={() => handleSendSession()}
         >
-          {sending ? "…" : isRun ? <><Icon name="hourglass" size={13} /> 排队</> : "发送"}
+          {side.label || (sending ? "…" : isRun ? <><Icon name="hourglass" size={13} /> {tr("排队", "Queue")}</> : tr("发送", "Send"))}
         </button>
       </div>
     </div>
@@ -735,6 +745,7 @@ export function MobileApp({
   onRequestRollback,
   rollbackPrefill,
   onConsumeRollbackPrefill,
+  chatEpoch,
   chatMessages,
   chatBusy,
   chatQueue = [],
@@ -1649,6 +1660,7 @@ export function MobileApp({
         />
 
         <div
+          data-chat-scope="assistant"
           ref={chatScrollRef}
           className="chat-messages"
           style={{ flex: 1 }}
@@ -1701,6 +1713,7 @@ export function MobileApp({
         )}
 
         <AssistantChatComposer
+          key={chatEpoch}
           mobile={true}
           chatBusy={chatBusy}
           chatQueue={chatQueue}

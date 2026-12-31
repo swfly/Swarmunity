@@ -1,3 +1,4 @@
+import { useChatTools } from "./ChatTools";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, fileTypeIconName } from "./Icons";
 import { appUrl, fileKindIcon, formatFileSize, getBrandAssets } from "../api";
@@ -236,9 +237,9 @@ export const AssistantMessageBubble = React.memo(function AssistantMessageBubble
         </div>
       ) : renderedHtml ? (
         msg.role === "assistant" ? (
-          <div className="md-body" dangerouslySetInnerHTML={{ __html: renderedHtml }} />
+          <div data-chat-body="assistant" className="md-body" dangerouslySetInnerHTML={{ __html: renderedHtml }} />
         ) : (
-          <div dangerouslySetInnerHTML={{ __html: renderedHtml }} />
+          <div data-chat-body="user" dangerouslySetInnerHTML={{ __html: renderedHtml }} />
         )
       ) : null}
 
@@ -492,7 +493,7 @@ const AssistantStreamingBubble = React.memo(function AssistantStreamingBubble({
       ) : null}
 
       {streamingHtml ? (
-        <div className="md-body chat-stream-md" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
+        <div data-chat-body="assistant" className="md-body chat-stream-md" dangerouslySetInnerHTML={{ __html: streamingHtml }} />
       ) : (
         <div className="chat-stream-wait">
           {cleanStatus || tr(`${brand.name}正在思考…`, `${brand.name} is thinking…`)}
@@ -666,8 +667,12 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
     );
   };
 
+  const inputRef = useRef(null);
+  const side = useChatTools("assistant", brandName || tr("主助理", "Assistant"), inputRef, updateChatInput, chatInput);
+
   const submitCurrent = () => {
     if ((!chatInput.trim() && chatAtts.length === 0) || chatUploading) return;
+    if (side.route(chatInput)) return;
     const txt = chatInput.trim();
     const atts = chatAtts;
     updateChatInput("");
@@ -768,12 +773,16 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
           >
             {chatUploading ? <Icon name="hourglass" size={14} /> : <Icon name="paperclip" size={14} />}
           </button>
+          {side.toggle}{side.tools}
           <textarea
+            ref={inputRef}
+            onSelect={side.remember}
+            onInput={side.remember}
             className="m-input"
             rows={1}
             value={chatInput}
             onChange={(e) => updateChatInput(e.target.value)}
-            placeholder={chatBusy ? tr("处理中，发送排队…", "Busy, will queue…") : tr("发消息或文件…", "Message or files…")}
+            placeholder={chatBusy ? tr("排队或 /side 旁聊", "Queue or /side") : tr("消息、文件或 /side", "Message, files or /side")}
           />
           {chatBusy && (
             <button type="button" className="btn btn-danger m-send-btn" onClick={onCancelChat} title="停止当前生成/等待">
@@ -785,9 +794,9 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
               type="submit"
               className="btn btn-primary m-send-btn"
               disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
-              title={chatBusy ? "加入排队，上一条完成后自动顺延执行" : "发送"}
+              title={side.label || (chatBusy ? "加入排队，上一条完成后自动顺延执行" : "发送")}
             >
-              {chatBusy ? tr("排队", "Queue") : tr("发送", "Send")}
+              {side.label || (chatBusy ? tr("排队", "Queue") : tr("发送", "Send"))}
             </button>
           )}
         </div>
@@ -900,7 +909,11 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
         >
           <Icon name={chatUploading ? "hourglass" : "paperclip"} size={14} />
         </button>
+        {side.toggle}{side.tools}
         <textarea
+          ref={inputRef}
+          onSelect={side.remember}
+          onInput={side.remember}
           rows={2}
           value={chatInput}
           onChange={(e) => updateChatInput(e.target.value)}
@@ -919,10 +932,10 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
           }}
           placeholder={
             chatBusy
-              ? tr("处理中，发送将自动排队…", "Busy — send to queue…")
+              ? tr("处理中，发送排队 · /side 旁聊", "Send to queue · /side for side chat")
               : undercover
               ? tr("输入指令或拖入文件…", "Type or drop files…")
-              : tr("闲聊、发文件或直接吩咐…", "Chat, drop files, or assign…")
+              : tr("闲聊、发文件或直接吩咐 · /side 旁聊", "Chat, drop files or assign · /side for side chat")
           }
         />
         {chatBusy && (
@@ -935,9 +948,9 @@ export const AssistantChatComposer = React.memo(function AssistantChatComposer({
             type="submit"
             className="btn btn-primary"
             disabled={chatUploading || (!chatInput.trim() && chatAtts.length === 0)}
-            title={chatBusy ? tr("加入排队，上一条完成后自动顺延执行", "Queue to run right after current turn") : tr("发送", "Send")}
+            title={side.label || (chatBusy ? tr("加入排队，上一条完成后自动顺延执行", "Queue to run right after current turn") : tr("发送", "Send"))}
           >
-            {chatBusy ? <><Icon name="hourglass" size={13} /> {tr("排队发", "Queue")}</> : tr("发送", "Send")}
+            {side.label || (chatBusy ? <><Icon name="hourglass" size={13} /> {tr("排队发", "Queue")}</> : tr("发送", "Send"))}
           </button>
         )}
       </div>

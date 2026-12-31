@@ -1,3 +1,4 @@
+import { useChatTools } from "./ChatTools";
 import CodexOptions from './CodexOptions';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, IconText, fileTypeIconName } from "./Icons";
@@ -239,7 +240,7 @@ const WorkCard = React.memo(function WorkCard({ it, fallbackEngine = "", isColla
   );
 });
 
-const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
+export const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
   selectedItem,
   snapshot,
   opencodeModels,
@@ -409,9 +410,12 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
     }
   };
 
+  const side = useChatTools(`work:${selectedItem.work_id}`, selectedItem.title, promptInputRef, updatePromptText, promptText);
+
   const handleSend = async (overrideText = null, forcedOutcome = null) => {
     if (!selectedItem || sending || uploadingFiles) return;
     const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
+    if (side.route(finalPrompt, overrideText !== null)) return;
     if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
     const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
     const curPred = predictionsState?.predictions?.[selectedItem.work_id];
@@ -828,8 +832,11 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
         </div>
       )}
 
+      {side.tools}
       <textarea
         ref={promptInputRef}
+        onSelect={side.remember}
+        onInput={side.remember}
         rows={3}
         value={promptText}
         onChange={(e) => updatePromptText(e.target.value)}
@@ -842,8 +849,8 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
         }}
         placeholder={
           isSelectedRunning
-            ? tr("运行中，回车自动排队发…", "Running… Enter to queue")
-            : tr("输入消息或拖入文件… (Enter 发送)", "Type a message or drop files… (Enter)")
+            ? tr("运行中，回车排队 · /side 旁聊", "Enter to queue · /side for side chat")
+            : tr("输入消息或拖入文件 · /side 旁聊", "Message or drop files · /side for side chat")
         }
       />
 
@@ -914,6 +921,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
           </label>
         </div>
         <div className="composer-btns">
+          {side.toggle}
           <input
             ref={fileInputRef}
             type="file"
@@ -936,7 +944,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            disabled={uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
+            disabled={Boolean(side.label) || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
             onClick={async () => {
               if (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0) return;
               const ok = await onAddIdea(selectedItem.work_id, promptText.trim(), pendingImages, pendingFiles);
@@ -955,7 +963,7 @@ const DesktopSessionComposer = React.memo(function DesktopSessionComposer({
             disabled={sending || uploadingFiles || (!promptText.trim() && pendingImages.length === 0 && pendingFiles.length === 0)}
             onClick={() => handleSend()}
           >
-            {sending ? tr("发送中…", "Sending…") : isSelectedRunning ? <><Icon name="hourglass" size={14} /> {tr("排队发", "Queue")}</> : <><Icon name="send" size={14} /> {tr("发送", "Send")}</>}
+            {side.label || (sending ? tr("发送中…", "Sending…") : isSelectedRunning ? <><Icon name="hourglass" size={14} /> {tr("排队发", "Queue")}</> : <><Icon name="send" size={14} /> {tr("发送", "Send")}</>)}
           </button>
         </div>
       </div>
@@ -1053,6 +1061,7 @@ export function DesktopApp({
   rollbackPrefill,
   onConsumeRollbackPrefill,
   chatOpen,
+  chatEpoch,
   chatMessages,
   chatBusy,
   chatQueue = [],
@@ -2643,6 +2652,7 @@ export function DesktopApp({
 
           <div
             className="chat-messages"
+            data-chat-scope="assistant"
             ref={chatScrollRef}
             onScroll={(e) => {
               const el = e.currentTarget;
@@ -2692,6 +2702,7 @@ export function DesktopApp({
           )}
 
           <AssistantChatComposer
+            key={chatEpoch}
             chatBusy={chatBusy}
             chatQueue={chatQueue}
             undercover={undercover}

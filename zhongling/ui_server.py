@@ -83,6 +83,7 @@ from .e2ee import E2EEManager, E2EEReplayStoreError
 from .engine_settings import EngineSettingsManager
 from .chatgroup_node import ChatgroupNode
 from .group_assistant import GroupAssistant
+from .side_chat import answer_side_question
 from .persona import PersonaManager
 from .knowledge_memory import KnowledgeMemoryManager
 from .lang import get_language_config, update_language_config
@@ -2717,6 +2718,9 @@ async def api_get_brand_asset(filename: str):
     if target is None:
         raise HTTPException(status_code=404, detail="形象素材不存在")
     return FileResponse(str(target), headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+app.add_api_route("/api/chat/side", answer_side_question, methods=["POST"])
 
 
 @app.post("/api/chat")

@@ -491,7 +491,7 @@ export const SingleMessage = React.memo(function SingleMessage({
               })}
             </div>
           )}
-          {msg.text ? <div className="msg-user-text">{msg.text}</div> : null}
+          {msg.text ? <div data-chat-body="user" className="msg-user-text">{msg.text}</div> : null}
         </div>
       </div>
     );
@@ -592,7 +592,7 @@ export const SingleMessage = React.memo(function SingleMessage({
           </div>
         ) : null}
         {effectiveText ? (
-          <div className="md-body" dangerouslySetInnerHTML={{ __html: html }} />
+          <div data-chat-body="assistant" className="md-body" dangerouslySetInnerHTML={{ __html: html }} />
         ) : msg.streaming && latestProgress ? (
           <ActivityText
             key={latestProgress}
@@ -919,6 +919,7 @@ export const MessageList = React.memo(function MessageList({
 
   return (
     <div
+      data-chat-scope={`work:${workId}`}
       className={`session-chat-scroll ${extraClass}`.trim()}
       style={bottomPadPx != null ? { paddingBottom: `${bottomPadPx}px` } : undefined}
       ref={scrollerRef}
