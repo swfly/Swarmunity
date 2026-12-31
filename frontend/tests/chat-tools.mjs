@@ -20,8 +20,8 @@ const { outputFiles } = await build({
     const root = createRoot(document.getElementById("root"));
     window.sent = [];
     window.renderChat = (mobile, assistant, id, busy) => {
-      const text = "**" + id + "**\\n\\n~~~js\\nfirst\\nsecond\\n~~~".replaceAll("~~~", String.fromCharCode(96).repeat(3));
-      const messages = [{role:"assistant", id, content:text, text}];
+      const text = window.tableText || "**" + id + "**\\n\\n~~~js\\nfirst\\nsecond\\n~~~".replaceAll("~~~", String.fromCharCode(96).repeat(3));
+      const messages = [{role:"assistant", id, content:text, text, ask_questions:window.questions}];
       const Composer = mobile ? MobileSessionComposer : DesktopSessionComposer;
       const item = {work_id:id, title:id, state:busy ? "running" : "waiting_input", memory:{ideas:window.ideas || []}};
       root.render(assistant ? <>
@@ -228,6 +228,45 @@ try {
     await side.waitFor();
     assert.equal(await side.locator("blockquote").count(),0);
     assert.equal(await side.locator(".side-log button").count(),0);
+    if (mobile && !assistant) {
+      await page.evaluate(() => { window.questions = [{id:"q", question:"Which command?"}]; });
+      await render("card", false);
+      await page.locator(".askq-custom-input").waitFor();
+      await input.fill("keep this draft");
+      const count = requests.length;
+      for (const answer of ["/side", "/side literal answer"]) {
+        const before = await page.evaluate(() => window.sent.length);
+        await page.locator(".askq-custom-input").fill(answer);
+        await page.locator(".askq-card button[type=submit]").click();
+        assert.deepEqual(await page.evaluate(n => window.sent.slice(n), before), [["send", answer]]);
+        assert.equal(await input.inputValue(), "keep this draft");
+        assert.equal(await side.count(), 0);
+        assert.equal(requests.length, count);
+      }
+    }
+    await page.evaluate(() => {
+      window.questions = undefined;
+      window.tableText = "| CPU | RAM | Disk |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | | 6 |";
+    });
+    await render("table", false);
+    const table = "[data-chat-body] table";
+    const expected = "CPU\tRAM\tDisk\n1\t2\t3\n4\t\t6";
+    await select(table);
+    await buttons.first().click();
+    assert.equal(await input.inputValue(), expected.split("\n").map(row => "> " + row).join("\n") + "\n\n");
+    await page.locator(table).evaluate(el => {
+      const range = document.createRange();
+      range.setStart(el.rows[0].cells[0].firstChild, 1);
+      range.setEnd(el.rows[0].cells[1].firstChild, 2);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+    });
+    await buttons.last().click();
+    await side.locator("textarea").fill("compare");
+    await side.locator("footer button").click();
+    await side.getByText("answer compare").waitFor();
+    assert.equal(requests.at(-1).selection, "PU\tRA");
+    assert.equal(requests.at(-1).recent.at(-1).text, expected);
     console.log(mobile ? "mobile" : "desktop", assistant ? "assistant" : "managed", "passed");
     await page.close();
   }

@@ -28,7 +28,19 @@ function bodyText(root, range) {
       parts.push("\n");
       return;
     }
-    const block = node.matches("p,div,pre,blockquote,li,tr,h1,h2,h3,h4,h5,h6");
+    if (node.tagName === "TR") {
+      newline();
+      let first = true;
+      for (const cell of node.cells) {
+        if (range && !range.intersectsNode(cell)) continue;
+        if (!first) parts.push("\t");
+        first = false;
+        read(cell);
+      }
+      parts.push("\n");
+      return;
+    }
+    const block = node.matches("p,div,pre,blockquote,li,h1,h2,h3,h4,h5,h6");
     if (block) newline();
     node.childNodes.forEach(read);
     if (block) newline();

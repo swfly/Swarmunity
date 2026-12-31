@@ -162,10 +162,11 @@ export const MobileSessionComposer = React.memo(function MobileSessionComposer({
     }
   };
 
-  const handleSendSession = async (overrideText = null, forcedOutcome = null) => {
+  const handleSendSession = async (source = "composer", overrideText = null) => {
     if (!selectedItem || sending || uploadingFiles) return;
     const finalPrompt = (overrideText !== null ? overrideText : promptText).trim();
-    if (side.route(finalPrompt, overrideText !== null)) return;
+    if (source !== "answer" && side.route(finalPrompt, source === "prediction")) return;
+    const forcedOutcome = source === "prediction" ? "accepted_direct" : source === "answer" ? "none" : null;
     if (!finalPrompt && pendingImages.length === 0 && pendingFiles.length === 0) return;
     const isRun = selectedItem.worker?.status === "running" || selectedItem.state === "running";
     const curPred = predictionsState?.predictions?.[selectedItem.work_id];
@@ -290,7 +291,7 @@ export const MobileSessionComposer = React.memo(function MobileSessionComposer({
           compact={true}
           onSubmit={({ text }) => {
             if (!text) return;
-            return handleSendSession(text, "none");
+            return handleSendSession("answer", text);
           }}
         />
       )}
@@ -304,7 +305,7 @@ export const MobileSessionComposer = React.memo(function MobileSessionComposer({
             pickedPredRef.current = txt;
             setPromptText(txt);
           }}
-          onSendDirect={(txt) => handleSendSession(txt, "accepted_direct")}
+          onSendDirect={(txt) => handleSendSession("prediction", txt)}
           onParkSession={async () => {
             await onHibernate(selectedItem.work_id);
             onStyleFeedback?.(selectedItem.work_id, {
