@@ -1199,6 +1199,26 @@ class A2AManager:
             raise FileNotFoundError("附件已过期或暂无法从中继拉取")
         return fetched, att
 
+    def list_message_attachments(self, msg_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            target = next((m for m in self._messages if m.get("id") == msg_id), None)
+        if target is None:
+            return []
+        atts = normalize_attachments((target.get("envelope") or {}).get("attachments"))
+        out: list[dict[str, Any]] = []
+        for att in atts:
+            item = dict(att)
+            lp = self._local_att_path(msg_id, att)
+            if lp.is_file():
+                try:
+                    st = lp.stat()
+                    item["mtime"] = st.st_mtime
+                    item["local_size"] = st.st_size
+                except OSError:
+                    pass
+            out.append(item)
+        return out
+
     def _enrich_attachments(self, msg_id: str, env: dict[str, Any]) -> list[dict[str, Any]]:
         atts = normalize_attachments(env.get("attachments"))
         out: list[dict[str, Any]] = []

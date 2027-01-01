@@ -84,6 +84,9 @@ function normPathKey(rawPath) {
   if (/^ssh:\/\//i.test(s)) {
     return "ssh://" + s.slice(6).replace(/\/{2,}/g, "/").toLowerCase();
   }
+  if (/^a2a:\/\//i.test(s)) {
+    return "a2a://" + s.slice(6).replace(/\/{2,}/g, "/").toLowerCase();
+  }
   return s.replace(/\/{2,}/g, "/").toLowerCase();
 }
 
@@ -666,6 +669,7 @@ export function ResultViewerModal({
 
   const stats = info?.stats;
   const hasNanOrInf = Boolean(stats && (stats.nan_count > 0 || stats.inf_count > 0));
+  const isA2AAttachment = info?.source === "a2a" || /^a2a:\/\//i.test(String(info?.path || curPath));
   const shortName = (p) => String(p || "").split(/[\\/]/).pop() || p;
 
   return (
@@ -705,6 +709,11 @@ export function ResultViewerModal({
                   {info.width}×{info.height} · {fmtBytes(info.size)}
                   {stats && kind === "hdr" ? ` · p50 ${fmtNum(stats.p50)} · p95 ${fmtNum(stats.p95)} · max ${fmtNum(stats.max)}` : ""}
                   {hasNanOrInf ? <> · <Icon name="alert" size={12} /> NaN:{stats.nan_count} Inf:{stats.inf_count}</> : ""}
+                </span>
+              ) : isA2AAttachment ? (
+                <span>
+                  {tr("站内信附件", "Mail Attachment")}
+                  {info?.size ? ` · ${fmtBytes(info.size)}` : ""}
                 </span>
               ) : isMarkdown && info?.size ? (
                 <span>

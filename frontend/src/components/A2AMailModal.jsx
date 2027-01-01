@@ -156,6 +156,41 @@ function isImageMime(mime) {
   return /^image\/(png|jpeg|jpg|webp|gif)$/i.test(String(mime || ""));
 }
 
+const PREVIEWABLE_EXT_RE = /\.(exr|hdr|pfm|png|jpe?g|webp|bmp|gif|tiff?|svg|pdf|html?|mp4|webm|mov|m4v|txt|log|md|markdown|json|jsonl|csv|tsv|ya?ml|toml|ini|cfg|py|jsx?|tsx?|css|c|cc|cpp|cxx|h|hpp|cu|cuh|glsl|hlsl|wgsl|slang|sh|ps1|bat|xml)$/i;
+
+function isPreviewableAttachment(att) {
+  const name = String(att?.name || "").trim();
+  if (PREVIEWABLE_EXT_RE.test(name)) return true;
+  const mime = String(att?.mime || "").trim().toLowerCase();
+  return (
+    mime.startsWith("image/") ||
+    mime.startsWith("video/") ||
+    mime.startsWith("text/") ||
+    mime === "application/pdf" ||
+    mime === "application/json"
+  );
+}
+
+function attachmentBadgeTag(att) {
+  const name = String(att?.name || "").trim().toLowerCase();
+  if (/\.(exr|hdr|pfm)$/.test(name)) return "EXR";
+  if (/\.pdf$/.test(name)) return "PDF";
+  if (/\.html?$/.test(name)) return "HTML";
+  if (/\.(md|markdown)$/.test(name)) return "MD";
+  if (/\.(mp4|webm|mov|m4v)$/.test(name)) return "VIDEO";
+  if (/\.svg$/.test(name)) return "SVG";
+  return "";
+}
+
+function buildA2AMediaUri(msgId, att) {
+  const mid = String(msgId || "").trim();
+  const aid = String(att?.id || "").trim();
+  if (mid && aid) {
+    return `a2a://${encodeURIComponent(mid)}/${encodeURIComponent(aid)}`;
+  }
+  return String(att?.local_path || "").trim();
+}
+
 function getUnifiedBody(m) {
   return String(m?.body || m?.for_llm || m?.for_user || m?.summary || "").trim();
 }
@@ -310,6 +345,7 @@ export function A2AMailModal({
   onRefreshA2A,
   onHandoffToAssistant,
   onOpenCollabRoom,
+  onPreviewMedia,
   browserNotifPerm = "unsupported",
   browserNotifEnabled = true,
   onRequestBrowserNotif,
@@ -678,13 +714,29 @@ export function A2AMailModal({
     setExpandedBodyIds((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
   };
 
-  const renderAttachmentStrip = (attachments) => {
+  const renderAttachmentStrip = (msgId, attachments) => {
     if (!Array.isArray(attachments) || attachments.length === 0) return null;
     return (
       <div className="a2a-att-strip">
         {attachments.map((att) => {
           const url = appUrl(att.url || "");
+          const mediaUri = buildA2AMediaUri(msgId, att);
+          const canPreview = Boolean(onPreviewMedia && mediaUri && isPreviewableAttachment(att));
           if (isImageMime(att.mime)) {
+            if (canPreview) {
+              return (
+                <button
+                  key={att.id}
+                  type="button"
+                  className="a2a-att-img-card"
+                  onClick={() => onPreviewMedia(mediaUri)}
+                  title={tr(`${att.name} (${fmtBytes(att.size)}) — 点击预览大图`, `${att.name} (${fmtBytes(att.size)}) — Click to preview`)}
+                >
+                  <img src={url} alt={att.name} loading="lazy" />
+                  <span className="a2a-att-img-cap">{att.name}</span>
+                </button>
+              );
+            }
             return (
               <a
                 key={att.id}
@@ -699,16 +751,46 @@ export function A2AMailModal({
               </a>
             );
           }
+          if (canPreview) {
+            const tag = attachmentBadgeTag(att);
+            return (
+              <div key={att.id} className="a2a-att-file-wrap">
+                <button
+                  type="button"
+                  className="a2a-att-file-chip is-previewable"
+                  onClick={() => onPreviewMedia(mediaUri)}
+                  title={tr(`预览 ${att.name} (${fmtBytes(att.size)})`, `Preview ${att.name} (${fmtBytes(att.size)})`)}
+                >
+                  {tag ? (
+                    <span className="a2a-att-kind-badge">{tag}</span>
+                  ) : (
+                    <Icon name="file-text" size={14} />
+                  )}
+                  <span className="a2a-att-name">{att.name}</span>
+                  <span className="a2a-att-size">{fmtBytes(att.size)}</span>
+                </button>
+                <a
+                  href={`${url}?download=1`}
+                  download={att.name || ""}
+                  className="a2a-att-dl-btn"
+                  title={tr(`下载 ${att.name}`, `Download ${att.name}`)}
+                  aria-label={tr(`下载 ${att.name}`, `Download ${att.name}`)}
+                >
+                  <Icon name="download" size={13} />
+                </a>
+              </div>
+            );
+          }
           return (
             <a
               key={att.id}
               href={`${url}?download=1`}
-              target="_blank"
-              rel="noopener noreferrer"
+              download={att.name || ""}
               className="a2a-att-file-chip"
               title={tr(`下载 ${att.name} (${fmtBytes(att.size)})`, `Download ${att.name} (${fmtBytes(att.size)})`)}
             >
-              <span><Icon name="paperclip" size={14} /> {att.name}</span>
+              <Icon name="paperclip" size={14} />
+              <span className="a2a-att-name">{att.name}</span>
               <span className="a2a-att-size">{fmtBytes(att.size)}</span>
             </a>
           );
@@ -1643,7 +1725,7 @@ export function A2AMailModal({
                   </div>
                 )}
 
-                {renderAttachmentStrip(m.attachments)}
+                {renderAttachmentStrip(m.id, m.attachments)}
 
                 {canExpandRaw && (
                   <div className="a2a-raw-wrap">

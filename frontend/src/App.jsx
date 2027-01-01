@@ -3770,6 +3770,7 @@ export default function App() {
             onRequestBrowserNotif={handleToggleBrowserNotif}
             undercover={undercover}
             brandConfig={brandConfig}
+            onPreviewMedia={openResultViewer}
             onHandoffToAssistant={(chatSnap) => {
               if (chatSnap) applyChatState(chatSnap);
               setA2AOpen(false);

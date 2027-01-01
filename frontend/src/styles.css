@@ -7994,12 +7994,16 @@ textarea[rows="1"]::placeholder,
   display: flex;
   flex-direction: column;
   width: 118px;
+  padding: 0;
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid var(--border);
   background: var(--bg-subtle);
   text-decoration: none;
+  text-align: left;
+  font: inherit;
   color: var(--text-soft);
+  cursor: pointer;
   transition: border-color 0.14s ease, transform 0.14s ease;
 }
 .a2a-att-img-card:hover {
@@ -8019,6 +8023,19 @@ textarea[rows="1"]::placeholder,
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.a2a-att-file-wrap {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+.a2a-att-file-wrap:hover {
+  border-color: var(--amber-border);
+}
 .a2a-att-file-chip {
   display: inline-flex;
   align-items: center;
@@ -8028,13 +8045,54 @@ textarea[rows="1"]::placeholder,
   border: 1px solid var(--border);
   background: var(--bg-subtle);
   color: var(--text);
+  font: inherit;
   font-size: 12px;
   text-decoration: none;
   max-width: 100%;
-  transition: border-color 0.14s ease;
+  min-width: 0;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease;
 }
 .a2a-att-file-chip:hover {
   border-color: var(--amber-border);
+  color: var(--amber);
+}
+.a2a-att-file-chip.is-previewable {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  flex: 1 1 auto;
+}
+.a2a-att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.a2a-att-kind-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  border: 1px solid var(--amber-border);
+  flex-shrink: 0;
+}
+.a2a-att-dl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 8px;
+  border-left: 1px solid var(--border);
+  color: var(--text-muted);
+  text-decoration: none;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.a2a-att-dl-btn:hover {
+  background: var(--bg-hover);
   color: var(--amber);
 }
 .a2a-att-size {

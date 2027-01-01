@@ -442,3 +442,108 @@ def test_tunnel_rate_limit_isolates_nodes_behind_shared_nat():
     assert st.check_tunnel_rate_limit(shared_ip, "healthy-node") is True
     # Web login rate limit for that IP is also unpoisoned
     assert st.check_rate_limit(shared_ip, "healthy-node") is True
+
+
+def test_a2a_attachment_media_preview_and_sandbox_isolation(tmp_path):
+    from zhongling import ui_server
+
+    msg_id = "msg_test_preview_01"
+    att_dir = tmp_path / "a2a_attachments" / msg_id
+    att_dir.mkdir(parents=True)
+
+    # Create sample PNG, HTML, SVG, MD, and ZIP attachments
+    png_path = att_dir / "att_img_chart.png"
+    Image.new("RGB", (64, 48), color=(40, 120, 210)).save(png_path, format="PNG")
+    html_path = att_dir / "att_html_report.html"
+    html_path.write_text("<html><body><h1>Report</h1><script>1+1</script></body></html>", encoding="utf-8")
+    svg_path = att_dir / "att_svg_diagram.svg"
+    svg_path.write_text("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'></svg>", encoding="utf-8")
+    md_path = att_dir / "att_md_notes.md"
+    md_path.write_text("# Hello\n\nPreview body", encoding="utf-8")
+    zip_path = att_dir / "att_zip_pkg.zip"
+    zip_path.write_bytes(b"PK\x03\x04dummy")
+
+    att_map = {
+        "att_img": (png_path, {"id": "att_img", "name": "chart.png", "mime": "image/png", "size": png_path.stat().st_size}),
+        "att_html": (html_path, {"id": "att_html", "name": "report.html", "mime": "text/html", "size": html_path.stat().st_size}),
+        "att_svg": (svg_path, {"id": "att_svg", "name": "diagram.svg", "mime": "image/svg+xml", "size": svg_path.stat().st_size}),
+        "att_md": (md_path, {"id": "att_md", "name": "notes.md", "mime": "text/markdown", "size": md_path.stat().st_size}),
+        "att_zip": (zip_path, {"id": "att_zip", "name": "pkg.zip", "mime": "application/zip", "size": zip_path.stat().st_size}),
+    }
+
+    class _FakeA2A:
+        def get_attachment_file(self, mid: str, aid: str):
+            if mid != msg_id or aid not in att_map:
+                raise KeyError(f"missing {mid}/{aid}")
+            return att_map[aid]
+
+        def list_message_attachments(self, mid: str):
+            if mid != msg_id:
+                return []
+            return [dict(meta, mtime=fp.stat().st_mtime, local_size=fp.stat().st_size) for fp, meta in att_map.values()]
+
+    client = TestClient(ui_server.app)
+    with mock.patch.object(ui_server, "a2a_mgr", _FakeA2A()):
+        # 1) Inspect PNG via a2a:// URI -> clean name, empty parent, siblings scoped to message
+        r_img = client.get("/api/media/inspect", params={"path": f"a2a://{msg_id}/att_img"})
+        assert r_img.status_code == 200
+        d_img = r_img.json()
+        assert d_img["kind"] == "image"
+        assert d_img["name"] == "chart.png"
+        assert d_img["path"] == f"a2a://{msg_id}/att_img"
+        assert d_img["parent"] == ""
+        assert d_img["source"] == "a2a"
+        sib_names = [s["name"] for s in d_img["siblings"]]
+        assert "chart.png" in sib_names
+        assert "report.html" in sib_names
+        assert "pkg.zip" not in sib_names
+
+        # 2) Render PNG via /api/media/render
+        r_ren = client.get("/api/media/render", params={"path": f"a2a://{msg_id}/att_img", "max_dim": 400})
+        assert r_ren.status_code == 200
+        assert r_ren.headers["content-type"].startswith("image/")
+
+        # 3) Inspect HTML -> must return sandboxed /api/media/site/{token}/... and NEVER allow inline raw HTML
+        r_html = client.get("/api/media/inspect", params={"path": f"a2a://{msg_id}/att_html"})
+        assert r_html.status_code == 200
+        d_html = r_html.json()
+        assert d_html["kind"] == "html"
+        assert d_html["name"] == "report.html"
+        site_url = d_html["site_url"]
+        assert site_url.startswith("/api/media/site/")
+
+        r_site = client.get(site_url)
+        assert r_site.status_code == 200
+        csp = r_site.headers.get("content-security-policy", "")
+        assert "sandbox allow-scripts" in csp
+        assert "allow-same-origin" not in csp
+        assert "connect-src 'none'" in csp
+
+        # Direct /api/media/raw on a2a:// HTML must force attachment disposition + nosniff
+        r_html_raw = client.get("/api/media/raw", params={"path": f"a2a://{msg_id}/att_html"})
+        assert r_html_raw.status_code == 200
+        assert "attachment" in (r_html_raw.headers.get("content-disposition") or "").lower()
+        assert 'filename="report.html"' in (r_html_raw.headers.get("content-disposition") or "")
+        assert r_html_raw.headers.get("x-content-type-options") == "nosniff"
+
+        # 4) SVG via /api/media/raw has sandbox CSP + nosniff
+        r_svg_raw = client.get("/api/media/raw", params={"path": f"a2a://{msg_id}/att_svg"})
+        assert r_svg_raw.status_code == 200
+        assert r_svg_raw.headers.get("content-security-policy") == "sandbox"
+        assert r_svg_raw.headers.get("x-content-type-options") == "nosniff"
+
+        # 5) Markdown inspect + raw read + download clean filename
+        r_md = client.get("/api/media/inspect", params={"path": f"a2a://{msg_id}/att_md"})
+        assert r_md.status_code == 200
+        assert r_md.json()["kind"] == "text"
+        assert r_md.json()["name"] == "notes.md"
+        r_md_dl = client.get("/api/media/raw", params={"path": f"a2a://{msg_id}/att_md", "download": "1"})
+        assert r_md_dl.status_code == 200
+        assert 'filename="notes.md"' in (r_md_dl.headers.get("content-disposition") or "")
+        assert "Preview body" in r_md_dl.text
+
+        # 6) Traversal rejected with 400
+        r_bad = client.get("/api/media/inspect", params={"path": "a2a://../secret/att_1"})
+        assert r_bad.status_code == 400
+        r_missing = client.get("/api/media/inspect", params={"path": f"a2a://{msg_id}/att_nope"})
+        assert r_missing.status_code == 404

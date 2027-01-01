@@ -61,7 +61,14 @@ from .handoff import (
 from .http_compress import SafeGZipMiddleware
 from .pwa_assets import build_pwa_redirect, normalize_url_prefix, serve_pwa_asset
 from .media_viewer import (
+    HDR_SUFFIXES,
+    HTML_SUFFIXES,
+    IMAGE_SUFFIXES,
+    PDF_SUFFIXES,
     RangeNotSatisfiableError,
+    SVG_SUFFIXES,
+    TEXT_SUFFIXES,
+    VIDEO_SUFFIXES,
     classify_path,
     compute_diff_stats,
     get_or_build_video_preview,
@@ -389,6 +396,11 @@ _CODE_SUFFIXES = {
 def _parse_local_target(raw_url: str) -> tuple[Path, int | None]:
     s = raw_url.strip()
     line_num: int | None = None
+
+    a2a_target = _parse_a2a_media_uri(s)
+    if a2a_target is not None:
+        fpath, _att, _uri = _resolve_a2a_media(*a2a_target)
+        return fpath, None
 
     if s.lower().startswith("file:"):
         parsed = urlparse(s)
@@ -3675,11 +3687,66 @@ async def api_ingest_memory_event(body: MemoryEventReq):
 # --- Read-Only Graphics & Media Preview API (works locally & remotely over WSS tunnel!) ---
 
 
-def _resolve_media_path_maybe_remote(raw_path: str, ssh_host: str = "") -> tuple[str, str | None]:
-    """Resolve a local path or `ssh://<host_id>/<remote_path>` URI (or explicit `ssh_host`) to a local readable file path.
+_A2A_MEDIA_URI_RE = re.compile(r"^a2a://([^/?#]+)/([^/?#]+)$", re.IGNORECASE)
 
-    Returns `(local_path, remote_uri_or_None)`.
+
+def _parse_a2a_media_uri(raw_path: str) -> tuple[str, str] | None:
+    s = (raw_path or "").strip()
+    if not s.lower().startswith("a2a://"):
+        return None
+    m = _A2A_MEDIA_URI_RE.match(s)
+    if not m:
+        raise ValueError("非法站内信附件路径")
+    msg_id = unquote(m.group(1)).strip()
+    att_id = unquote(m.group(2)).strip()
+    if not msg_id or not att_id:
+        raise ValueError("非法站内信附件路径")
+    for part in (msg_id, att_id):
+        if "/" in part or "\\" in part or ".." in part or "\x00" in part:
+            raise ValueError("非法站内信附件路径")
+    return msg_id, att_id
+
+
+def _classify_filename_kind(name: str) -> str:
+    suf = Path(str(name or "")).suffix.lower()
+    if suf in HDR_SUFFIXES:
+        return "hdr"
+    if suf in IMAGE_SUFFIXES:
+        return "image"
+    if suf in HTML_SUFFIXES:
+        return "html"
+    if suf in VIDEO_SUFFIXES:
+        return "video"
+    if suf in PDF_SUFFIXES:
+        return "pdf"
+    if suf in SVG_SUFFIXES:
+        return "svg"
+    if suf in TEXT_SUFFIXES:
+        return "text"
+    return "other"
+
+
+def _resolve_a2a_media(msg_id: str, att_id: str) -> tuple[Path, dict[str, Any], str]:
+    if a2a_mgr is None:
+        raise FileNotFoundError("站内信模块尚未初始化")
+    try:
+        fpath, att = a2a_mgr.get_attachment_file(msg_id, att_id)
+    except KeyError as exc:
+        raise FileNotFoundError(str(exc)) from exc
+    canonical_uri = f"a2a://{quote(msg_id, safe='')}/{quote(att_id, safe='')}"
+    return fpath, att, canonical_uri
+
+
+def _resolve_media_path_maybe_remote(raw_path: str, ssh_host: str = "") -> tuple[str, str | None]:
+    """Resolve a local path, `a2a://<msg_id>/<att_id>`, or `ssh://<host_id>/<remote_path>` URI to a local readable file path.
+
+    Returns `(local_path, virtual_uri_or_None)`.
     """
+    a2a_target = _parse_a2a_media_uri(raw_path)
+    if a2a_target is not None:
+        fpath, _att, canonical_uri = _resolve_a2a_media(*a2a_target)
+        return str(fpath), canonical_uri
+
     from .ssh_hosts import fetch_remote_media_file, get_ssh_hosts_manager, parse_ssh_media_uri
 
     parsed = parse_ssh_media_uri(raw_path)
@@ -3704,6 +3771,38 @@ def _resolve_media_path_maybe_remote(raw_path: str, ssh_host: str = "") -> tuple
 async def api_media_inspect(response: Response, path: str, ssh_host: str = ""):
     response.headers["Cache-Control"] = "private, no-store"
     try:
+        a2a_target = _parse_a2a_media_uri(path)
+        if a2a_target is not None:
+            msg_id, att_id = a2a_target
+            fpath, att, canonical_uri = await asyncio.to_thread(_resolve_a2a_media, msg_id, att_id)
+            info = await asyncio.to_thread(inspect_media, str(fpath))
+            info = dict(info)
+            info["path"] = canonical_uri
+            info["name"] = str(att.get("name") or fpath.name)
+            info["parent"] = ""
+            info["source"] = "a2a"
+            siblings: list[dict[str, Any]] = []
+            if a2a_mgr is not None:
+                for s_att in await asyncio.to_thread(a2a_mgr.list_message_attachments, msg_id):
+                    s_id = str(s_att.get("id") or "").strip()
+                    s_name = str(s_att.get("name") or "").strip()
+                    if not s_id or not s_name:
+                        continue
+                    s_kind = _classify_filename_kind(s_name)
+                    if s_kind not in ("hdr", "image", "html", "video", "svg", "pdf"):
+                        continue
+                    entry: dict[str, Any] = {
+                        "path": f"a2a://{quote(msg_id, safe='')}/{quote(s_id, safe='')}",
+                        "name": s_name,
+                        "kind": s_kind,
+                        "size": int(s_att.get("local_size") or s_att.get("size") or 0),
+                    }
+                    if s_att.get("mtime"):
+                        entry["mtime"] = s_att["mtime"]
+                    siblings.append(entry)
+            info["siblings"] = siblings[:80]
+            return info
+
         from .ssh_hosts import get_ssh_hosts_manager, list_remote_media_dir, parse_ssh_media_uri
 
         parsed = parse_ssh_media_uri(path)
@@ -3890,12 +3989,24 @@ async def api_media_raw(
     try:
         range_hdr = request.headers.get("range")
         head_only = request.method == "HEAD"
-        cc = "private, max-age=300" if (v.strip() and not download) else "private, no-cache"
-        local_path, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path, ssh_host)
+        a2a_target = _parse_a2a_media_uri(path)
+        a2a_display_name = ""
+        if a2a_target is not None:
+            fpath, att, _ = await asyncio.to_thread(_resolve_a2a_media, *a2a_target)
+            local_path = str(fpath)
+            a2a_display_name = str(att.get("name") or fpath.name)
+        else:
+            local_path, _ = await asyncio.to_thread(_resolve_media_path_maybe_remote, path, ssh_host)
         orig_p = await asyncio.to_thread(parse_media_path, local_path)
+        display_name = a2a_display_name or orig_p.name
+        is_a2a = a2a_target is not None
+        # Untrusted A2A HTML attachments MUST be previewed via sandboxed /api/media/site/{token}/...
+        # Never serve them inline on 3721 same-origin through /api/media/raw.
+        download_eff = bool(download) or (is_a2a and orig_p.suffix.lower() in HTML_SUFFIXES)
+        cc = "private, max-age=300" if (v.strip() and not download_eff) else "private, no-cache"
         serve_path = str(orig_p)
         preview_tag = ""
-        if preview and not download and orig_p.is_file() and classify_path(orig_p) == "video":
+        if preview and not download_eff and orig_p.is_file() and classify_path(orig_p) == "video":
             pv_path, preview_tag = await asyncio.to_thread(get_or_build_video_preview, str(orig_p), max_height)
             serve_path = str(pv_path)
 
@@ -3903,8 +4014,12 @@ async def api_media_raw(
             sp = Path(serve_path)
             if sp.is_file() and sp.stat().st_size > 16 * 1024 * 1024:
                 resp_headers = {"Accept-Ranges": "bytes", "Cache-Control": cc}
-                if download:
-                    resp_headers["Content-Disposition"] = _attachment_disposition(orig_p.name)
+                if is_a2a:
+                    resp_headers["X-Content-Type-Options"] = "nosniff"
+                    if not download_eff and orig_p.suffix.lower() in SVG_SUFFIXES:
+                        resp_headers["Content-Security-Policy"] = "sandbox"
+                if download_eff:
+                    resp_headers["Content-Disposition"] = _attachment_disposition(display_name)
                 if preview_tag:
                     resp_headers["X-Swarmunity-Preview"] = preview_tag
                     resp_headers["Server-Timing"] = f'video_preview;dur={(time.perf_counter() - t0) * 1000.0:.1f};desc="{preview_tag}"'
@@ -3915,14 +4030,18 @@ async def api_media_raw(
         )
         headers = dict(headers)
         headers["Cache-Control"] = cc
+        if is_a2a:
+            headers["X-Content-Type-Options"] = "nosniff"
+            if not download_eff and orig_p.suffix.lower() in SVG_SUFFIXES:
+                headers["Content-Security-Policy"] = "sandbox"
         if preview_tag:
             headers["X-Swarmunity-Preview"] = preview_tag
             headers["Server-Timing"] = f'video_preview;dur={(time.perf_counter() - t0) * 1000.0:.1f};desc="{preview_tag}"'
-        if download:
-            headers["Content-Disposition"] = _attachment_disposition(orig_p.name)
+        if download_eff:
+            headers["Content-Disposition"] = _attachment_disposition(display_name)
         inm = (request.headers.get("if-none-match") or "").strip()
         etag = headers.get("ETag") or ""
-        if not range_hdr and not download and inm and etag and inm == etag:
+        if not range_hdr and not download_eff and inm and etag and inm == etag:
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cc})
         return Response(content=data, status_code=status_code, media_type=mime, headers=headers)
     except RangeNotSatisfiableError as exc:
