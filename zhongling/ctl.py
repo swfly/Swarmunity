@@ -105,6 +105,105 @@ def _cmd_status(_args: argparse.Namespace) -> None:
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
+def _cmd_engines(args: argparse.Namespace) -> None:
+    data = _req("GET", "/api/engines")
+    raw_engines = data.get("engines") if isinstance(data, dict) else {}
+    entries_map: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_engines, dict):
+        for k, v in raw_engines.items():
+            if isinstance(v, dict):
+                eid = str(v.get("id") or k).strip().lower()
+                if eid:
+                    entries_map[eid] = v
+    elif isinstance(raw_engines, list):
+        for v in raw_engines:
+            if isinstance(v, dict):
+                eid = str(v.get("id") or "").strip().lower()
+                if eid:
+                    entries_map[eid] = v
+
+    ordered_ids: list[str] = []
+    for eid in registered_engine_ids():
+        if eid in entries_map:
+            ordered_ids.append(eid)
+    for eid in entries_map:
+        if eid not in ordered_ids:
+            ordered_ids.append(eid)
+
+    rows: list[dict[str, Any]] = []
+    for eid in ordered_ids:
+        e = entries_map[eid]
+        models_val = e.get("models")
+        if isinstance(models_val, list):
+            models_count = len(models_val)
+        else:
+            models_count = int(e.get("models_count") or 0)
+        supports_work = bool(e.get("supports_work_session", True))
+        supports_asst = bool(e.get("supports_assistant", False))
+        supports_usage = bool(e.get("supports_usage_monitor", False))
+        roles_zh: list[str] = []
+        roles_en: list[str] = []
+        if supports_work:
+            roles_zh.append("会话")
+            roles_en.append("work_session")
+        if supports_asst:
+            roles_zh.append("助理")
+            roles_en.append("assistant")
+        if supports_usage:
+            roles_zh.append("额度")
+            roles_en.append("usage_monitor")
+        installed = bool(e.get("installed", False))
+        enabled = bool(e.get("enabled", True))
+        alive = bool(e.get("alive", False))
+        available = bool(e.get("available", enabled and (installed or alive)))
+        rows.append(
+            {
+                "id": eid,
+                "name": str(e.get("name") or eid),
+                "protocol": str(e.get("protocol") or "acp"),
+                "installed": installed,
+                "enabled": enabled,
+                "alive": alive,
+                "available": available,
+                "pid": e.get("pid"),
+                "models_count": models_count,
+                "supports_work_session": supports_work,
+                "supports_assistant": supports_asst,
+                "supports_usage_monitor": supports_usage,
+                "roles": roles_en,
+                "roles_zh": roles_zh,
+                "sessions": e.get("sessions") if isinstance(e.get("sessions"), dict) else {},
+                "error": str(e.get("error") or ""),
+            }
+        )
+
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "count": len(rows), "engines": rows}, ensure_ascii=False, indent=2))
+        return
+
+    if not rows:
+        print("未检测到已注册引擎。")
+        return
+
+    lines: list[str] = [f"本机已注册引擎（共 {len(rows)} 个）："]
+    for r in rows:
+        inst_s = "已安装" if r["installed"] else "未安装"
+        en_s = "已启用" if r["enabled"] else "已停用"
+        if r["alive"]:
+            live_s = f"运行中(PID {r['pid']})" if r.get("pid") else "运行中"
+        else:
+            live_s = "待命" if r["installed"] else "离线"
+        roles_s = "/".join(r["roles_zh"]) or "无"
+        line = (
+            f"- {r['id']} ({r['name']}, {r['protocol']}): "
+            f"{inst_s} | {en_s} | {live_s} | 能力: {roles_s} | 模型数: {r['models_count']}"
+        )
+        if r["error"]:
+            line += f" | 异常: {r['error']}"
+        lines.append(line)
+    print("\n".join(lines))
+
+
 def _cmd_unmanaged(args: argparse.Namespace) -> None:
     eng = getattr(args, "engine", "all") or "all"
     data = _req("GET", f"/api/discover/sessions?limit={int(args.limit)}&engine={eng}")
@@ -1418,6 +1517,9 @@ def main() -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status").set_defaults(func=_cmd_status)
+    eng_p = sub.add_parser("engines", help="实时查询本机已注册引擎的安装、启用、存活状态、能力边界与模型数")
+    eng_p.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    eng_p.set_defaults(func=_cmd_engines)
     sub.add_parser("usage").set_defaults(func=_cmd_usage)
     _add_room_commands(sub)
 
