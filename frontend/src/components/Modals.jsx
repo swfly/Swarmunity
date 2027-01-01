@@ -1915,6 +1915,7 @@ export function SettingsModal({
           >
             <Icon name="settings" size={13} />
             <span>{tr("常规", "General")}</span>
+            {(otaInfo?.update_available || drainArmed) && <span className="settings-tab-dot is-amber" />}
           </button>
           <button
             type="button"
@@ -1946,7 +1947,6 @@ export function SettingsModal({
           >
             <Icon name="package" size={13} />
             <span>{tr("扩展与维护", "System")}</span>
-            {(otaInfo?.update_available || drainArmed) && <span className="settings-tab-dot is-amber" />}
           </button>
         </div>
 
@@ -2222,6 +2222,123 @@ export function SettingsModal({
               <span><Icon name="brain" size={14} /> {tr("个人思维镜像与静默预测", " Mind Mirror & Silent Predictions")}</span>
               <button type="button" className="btn btn-xs btn-accent" onClick={onOpenStyleMirror}>
                 {tr("打开思维镜像", "Open Mind Mirror")}
+              </button>
+            </div>
+          </div>
+
+          {otaInfo && (
+            <div className="card-block subtle" style={{ marginTop: 4 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ flex: 1, minWidth: 180 }}>
+                  <strong><Icon name="package" size={14} /> {tr("公网代码包热更新", " OTA Code Updates")}</strong>
+                  <div className="muted-sm" style={{ marginTop: 2 }}>
+                    {tr("当前版本：", "Current: ")}
+                    <code>{otaInfo?.current?.version || tr("本地开发版", "local dev")}</code>
+                    {otaInfo?.remote?.version ? (
+                      <>
+                        {tr(" · 公网最新：", " · Latest: ")}
+                        <code>{otaInfo.remote.version}</code>
+                      </>
+                    ) : null}
+                    {otaInfo?.auto_update ? tr(" · 空闲自动更新已开", " · Auto-update on idle") : ""}
+                  </div>
+                  {otaInfo?.remote?.notes && (
+                    <div className="muted-sm" style={{ marginTop: 2 }}>
+                      {tr("更新说明：", "Release notes: ")}
+                      {otaInfo.remote.notes}
+                    </div>
+                  )}
+                  {(otaMsg || otaInfo?.last_result || otaInfo?.last_error) && (
+                    <div
+                      className="muted-sm"
+                      style={{
+                        marginTop: 3,
+                        color: otaInfo?.last_error ? "var(--red, #f87171)" : "var(--green, #4ade80)",
+                      }}
+                    >
+                      {otaMsg || otaInfo?.last_error || otaInfo?.last_result}
+                    </div>
+                  )}
+                  {otaInfo?.daemon_restart_required && (
+                    <div
+                      className="muted-sm"
+                      style={{
+                        marginTop: 5,
+                        padding: "6px 9px",
+                        borderRadius: 8,
+                        background: "var(--amber-bg)",
+                        border: "1px solid var(--amber-border)",
+                        color: "var(--amber)",
+                      }}
+                    >
+                      <Icon name="alert" size={13} />{" "}
+                      {tr(
+                        "底层 Daemon（3722）含新代码更新，OTA 不会自动重启它以免中断运行中的任务。请在方便时点击下方「预约重启」或手动重启 3722 生效。",
+                        "3722 Daemon has updated code. OTA never restarts the daemon automatically; use Graceful Restart below or restart 3722 manually when ready."
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    disabled={otaBusy || !otaInfo?.configured}
+                    onClick={handleCheckUpdate}
+                  >
+                    {otaBusy ? tr("处理中…", "Working…") : tr("检查更新", "Check Updates")}
+                  </button>
+                  {otaInfo?.update_available && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={otaBusy}
+                      onClick={handleApplyUpdate}
+                    >
+                      <Icon name="download" size={13} /> {tr("立即更新", " Update Now")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="card-block subtle" style={{ marginTop: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <strong><Icon name="clock" size={14} /> {tr("跑完自动重启底层（3722）", " Graceful Daemon Restart (3722)")}</strong>
+                <div className="muted-sm" style={{ marginTop: 2 }}>
+                  {drainRestarting
+                    ? tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon gracefully…")
+                    : drainArmed
+                    ? tr(
+                        `已预约 · 当前 ${drainState?.busy_count || 0} 个任务运行中${drainState?.queued_count ? `，${drainState.queued_count} 条排队` : ""}，全员空闲 12 秒后自动重启`,
+                        `Armed · ${drainState?.busy_count || 0} running${drainState?.queued_count ? `, ${drainState.queued_count} queued` : ""}; will restart 12s after all idle`
+                      )
+                    : tr(
+                        "不打断当前在跑的长任务，等所有任务与排队自然结束后自动重启生效（支持手机远程预约）",
+                        "Waits for all running & queued tasks to finish before restarting cleanly (works remotely too)"
+                      )}
+                </div>
+                {drainState?.last_result && !drainArmed && !drainRestarting && (
+                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--green, #4ade80)" }}>
+                    <Icon name="check" size={14} /> {drainState.last_result}
+                  </div>
+                )}
+                {drainState?.last_error && (
+                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
+                    <Icon name="alert" size={14} /> {drainState.last_error}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className={`btn btn-xs ${drainArmed ? "btn-danger" : "btn-primary"}`}
+                style={{ flexShrink: 0 }}
+                disabled={drainRestarting}
+                onClick={() => (drainArmed ? onCancelDrain?.() : onArmDrain?.())}
+              >
+                {drainRestarting ? tr("重启中…", "Restarting…") : drainArmed ? tr("取消预约", "Cancel") : tr("预约重启", "Schedule Restart")}
               </button>
             </div>
           </div>
@@ -2789,83 +2906,6 @@ export function SettingsModal({
             )}
           </div>
 
-          {otaInfo && (
-            <div className="card-block subtle" style={{ marginTop: 4 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ flex: 1, minWidth: 180 }}>
-                  <strong><Icon name="package" size={14} /> {tr("公网代码包热更新", " OTA Code Updates")}</strong>
-                  <div className="muted-sm" style={{ marginTop: 2 }}>
-                    {tr("当前版本：", "Current: ")}
-                    <code>{otaInfo?.current?.version || tr("本地开发版", "local dev")}</code>
-                    {otaInfo?.remote?.version ? (
-                      <>
-                        {tr(" · 公网最新：", " · Latest: ")}
-                        <code>{otaInfo.remote.version}</code>
-                      </>
-                    ) : null}
-                    {otaInfo?.auto_update ? tr(" · 空闲自动更新已开", " · Auto-update on idle") : ""}
-                  </div>
-                  {otaInfo?.remote?.notes && (
-                    <div className="muted-sm" style={{ marginTop: 2 }}>
-                      {tr("更新说明：", "Release notes: ")}
-                      {otaInfo.remote.notes}
-                    </div>
-                  )}
-                  {(otaMsg || otaInfo?.last_result || otaInfo?.last_error) && (
-                    <div
-                      className="muted-sm"
-                      style={{
-                        marginTop: 3,
-                        color: otaInfo?.last_error ? "var(--red, #f87171)" : "var(--green, #4ade80)",
-                      }}
-                    >
-                      {otaMsg || otaInfo?.last_error || otaInfo?.last_result}
-                    </div>
-                  )}
-                  {otaInfo?.daemon_restart_required && (
-                    <div
-                      className="muted-sm"
-                      style={{
-                        marginTop: 5,
-                        padding: "6px 9px",
-                        borderRadius: 8,
-                        background: "var(--amber-bg)",
-                        border: "1px solid var(--amber-border)",
-                        color: "var(--amber)",
-                      }}
-                    >
-                      <Icon name="alert" size={13} />{" "}
-                      {tr(
-                        "底层 Daemon（3722）含新代码更新，OTA 不会自动重启它以免中断运行中的任务。请在方便时点击下方「预约重启」或手动重启 3722 生效。",
-                        "3722 Daemon has updated code. OTA never restarts the daemon automatically; use Graceful Restart below or restart 3722 manually when ready."
-                      )}
-                    </div>
-                  )}
-                </div>
-                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    disabled={otaBusy || !otaInfo?.configured}
-                    onClick={handleCheckUpdate}
-                  >
-                    {otaBusy ? tr("处理中…", "Working…") : tr("检查更新", "Check Updates")}
-                  </button>
-                  {otaInfo?.update_available && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-primary"
-                      disabled={otaBusy}
-                      onClick={handleApplyUpdate}
-                    >
-                      <Icon name="download" size={13} /> {tr("立即更新", " Update Now")}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-
           {(remoteMode || forceRelayPref) && (
             <div className="card-block subtle" style={{ marginTop: 4 }}>
               <label style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer" }}>
@@ -2891,45 +2931,6 @@ export function SettingsModal({
               </label>
             </div>
           )}
-
-          <div className="card-block subtle" style={{ marginTop: 4 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <div>
-                <strong><Icon name="clock" size={14} /> {tr("跑完自动重启底层（3722）", " Graceful Daemon Restart (3722)")}</strong>
-                <div className="muted-sm" style={{ marginTop: 2 }}>
-                  {drainRestarting
-                    ? tr("正在无感重启 3722 Daemon…", "Restarting 3722 Daemon gracefully…")
-                    : drainArmed
-                    ? tr(
-                        `已预约 · 当前 ${drainState?.busy_count || 0} 个任务运行中${drainState?.queued_count ? `，${drainState.queued_count} 条排队` : ""}，全员空闲 12 秒后自动重启`,
-                        `Armed · ${drainState?.busy_count || 0} running${drainState?.queued_count ? `, ${drainState.queued_count} queued` : ""}; will restart 12s after all idle`
-                      )
-                    : tr(
-                        "不打断当前在跑的长任务，等所有任务与排队自然结束后自动重启生效（支持手机远程预约）",
-                        "Waits for all running & queued tasks to finish before restarting cleanly (works remotely too)"
-                      )}
-                </div>
-                {drainState?.last_result && !drainArmed && !drainRestarting && (
-                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--green, #4ade80)" }}>
-                    <Icon name="check" size={14} /> {drainState.last_result}
-                  </div>
-                )}
-                {drainState?.last_error && (
-                  <div className="muted-sm" style={{ marginTop: 3, color: "var(--red, #f87171)" }}>
-                    <Icon name="alert" size={14} /> {drainState.last_error}
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                className={`btn btn-xs ${drainArmed ? "btn-danger" : "btn-primary"}`}
-                disabled={drainRestarting}
-                onClick={() => (drainArmed ? onCancelDrain?.() : onArmDrain?.())}
-              >
-                {drainRestarting ? tr("重启中…", "Restarting…") : drainArmed ? tr("取消预约", "Cancel") : tr("预约重启", "Schedule Restart")}
-              </button>
-            </div>
-          </div>
 
           <div className="card-block subtle" style={{ marginTop: 4 }}>
             <div>
