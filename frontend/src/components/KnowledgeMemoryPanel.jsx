@@ -11,6 +11,24 @@ const SOURCE_LABELS = {
   plugin_events: ["插件投递事件", "Plugin Events"],
 };
 
+const CORE_MEMORY_PAGES = [
+  "people.md",
+  "projects.md",
+  "commitments.md",
+  "assistant.md",
+  "profile.md",
+  "stories.md",
+];
+
+const BRANCH_META = {
+  people: { icon: "users", zh: "人脉档案", en: "People" },
+  projects: { icon: "layers", zh: "项目进度", en: "Projects" },
+  commitments: { icon: "bell", zh: "约定与等待", en: "Commitments" },
+  assistant: { icon: "sparkle", zh: "助理与默契", en: "Assistant" },
+  profile: { icon: "user", zh: "个人背景", en: "Profile" },
+  stories: { icon: "book", zh: "人生片段与共同记忆", en: "Stories & Memories", preserve: true },
+};
+
 function scopeLabel(scope, tr) {
   const s = String(scope || "assistant_only");
   if (s === "assistant_only") return tr("仅主助理", "Assistant Only");
@@ -561,33 +579,40 @@ export function KnowledgeMemoryPanel({ active }) {
             <div className="km-empty-hint">{tr("加载档案树…", "Loading memory tree…")}</div>
           ) : (
             <div className="km-tree-groups">
-              {groupedPages.map(([branch, list]) => (
-                <div key={branch} className="km-tree-group">
-                  <div className="mono km-tree-branch">{branch}</div>
-                  {list.map((p) => {
-                    const isSel = p.path === selectedPath;
-                    return (
-                      <button
-                        key={p.path}
-                        type="button"
-                        className={`km-page-btn ${isSel ? "is-active" : ""} ${p.enabled ? "" : "is-disabled"}`}
-                        onClick={() => setSelectedPath(p.path)}
-                      >
-                        <div className="km-page-btn-top">
-                          <span className="km-page-btn-title">{p.title}</span>
-                          <span className="km-page-btn-icons">
-                            {p.locked && <Icon name="lock" size={11} />}
-                            {!p.enabled && <span className="km-off-badge">{tr("关", "OFF")}</span>}
-                          </span>
-                        </div>
-                        <div className="mono km-page-btn-sub">
-                          {p.path} · {p.chars}c
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              ))}
+              {groupedPages.map(([branch, list]) => {
+                const bm = BRANCH_META[branch] || null;
+                return (
+                  <div key={branch} className={`km-tree-group ${branch === "stories" ? "is-stories" : ""}`}>
+                    <div className={`km-tree-branch ${branch === "stories" ? "is-stories" : ""}`}>
+                      {bm ? <Icon name={bm.icon} size={11} /> : null}
+                      <span>{bm ? tr(bm.zh, bm.en) : branch}</span>
+                    </div>
+                    {list.map((p) => {
+                      const isSel = p.path === selectedPath;
+                      const isStoryPage = p.branch === "stories" || p.path === "stories.md" || p.path.startsWith("stories/");
+                      return (
+                        <button
+                          key={p.path}
+                          type="button"
+                          className={`km-page-btn ${isSel ? "is-active" : ""} ${isStoryPage ? "is-stories" : ""} ${p.enabled ? "" : "is-disabled"}`}
+                          onClick={() => setSelectedPath(p.path)}
+                        >
+                          <div className="km-page-btn-top">
+                            <span className="km-page-btn-title">{p.title}</span>
+                            <span className="km-page-btn-icons">
+                              {p.locked && <Icon name="lock" size={11} />}
+                              {!p.enabled && <span className="km-off-badge">{tr("关", "OFF")}</span>}
+                            </span>
+                          </div>
+                          <div className="mono km-page-btn-sub">
+                            {p.path} · {p.chars}c
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -608,6 +633,14 @@ export function KnowledgeMemoryPanel({ active }) {
                     <h4>{pageData.title}</h4>
                     <span className="tag-chip mono">{pageData.path}</span>
                     <span className="tag-chip">{scopeLabel(pageData.scope, tr)}</span>
+                    {(pageData.branch === "stories" || pageData.path === "stories.md" || pageData.path.startsWith("stories/")) && (
+                      <span
+                        className="tag-chip km-preserve-pill"
+                        title={tr("增量沉淀页面：自动整理严禁剪枝已有真实故事", "Preserve & Merge: auto-refresh never prunes existing true stories")}
+                      >
+                        <Icon name="book" size={11} /> {tr("增量珍藏", "Preserve & Merge")}
+                      </span>
+                    )}
                   </div>
                   {pageData.summary && <div className="km-detail-summary">{pageData.summary}</div>}
                 </div>
@@ -636,7 +669,7 @@ export function KnowledgeMemoryPanel({ active }) {
                   >
                     <Icon name="edit" size={12} /> {editing ? tr("预览", "Preview") : tr("编辑", "Edit")}
                   </button>
-                  {!["people.md", "projects.md", "commitments.md", "assistant.md", "profile.md"].includes(pageData.path) && (
+                  {!CORE_MEMORY_PAGES.includes(pageData.path) && (
                     <button
                       type="button"
                       className="btn btn-xs btn-ghost"

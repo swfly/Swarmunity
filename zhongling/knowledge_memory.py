@@ -5,7 +5,9 @@ Orthogonal to `style_memory.py` (which models *how* the user decides & communica
 - People & ongoing relationships (`people.md`, auto-splitting into `people/<slug>.md`)
 - Code & non-code projects global progress (`projects.md`, auto-splitting into `projects/<slug>.md`)
 - Commitments, promises & waiting-on items (`commitments.md`)
+- Assistant self-identity & rapport (`assistant.md`)
 - Lightweight personal profile & long-term preferences (`profile.md`)
+- Personal life stories, crafted works, key essays & shared memories (`stories.md`, Preserve & Merge, splitting into `stories/<slug>.md`)
 - Arbitrary user/hydrator-grown topic branches (e.g., `music/`, `papers/`, `health/`)
 
 Design invariants:
@@ -56,6 +58,15 @@ MAX_PATH_DEPTH = 3
 
 VALID_SCOPES_STATIC = ("assistant_only", "routines_read", "workers_read")
 DEFAULT_SOURCES = ("assistant_chat", "a2a_mail", "sessions_and_handoffs", "plugin_events")
+CORE_MEMORY_PAGES = ("people.md", "projects.md", "commitments.md", "assistant.md", "profile.md", "stories.md")
+CORE_BRANCH_LABELS: dict[str, tuple[str, str]] = {
+    "people": ("人脉档案", "People"),
+    "projects": ("项目进度", "Projects"),
+    "commitments": ("约定与等待", "Commitments"),
+    "assistant": ("助理与默契", "Assistant"),
+    "profile": ("个人背景", "Profile"),
+    "stories": ("人生片段与共同记忆", "Life Stories & Shared Memories"),
+}
 
 _SAFE_REL_PATH_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*){0,2}\.md$")
 _SCOPE_PROJECT_RE = re.compile(r"^project:[A-Za-z0-9_.\-\u4e00-\u9fff]{1,60}$")
@@ -277,6 +288,19 @@ def _default_seed_pages() -> list[tuple[str, dict[str, Any], str]]:
                 "updated_at": now,
             },
             "（按需轻记个人长期背景与偏好。）",
+        ),
+        (
+            "stories.md",
+            {
+                "title": "人生片段与共同记忆",
+                "summary": "珍藏用户亲口分享的人生经历、器物作品、重要文章与思想，以及与助理之间的共同记忆（增量沉淀，严禁刷新器剪枝；超长时可按主题拆分为 stories/<名>.md）",
+                "enabled": True,
+                "scope": "assistant_only",
+                "locked": False,
+                "tags": ["stories", "memories", "milestones"],
+                "updated_at": now,
+            },
+            "（尚未整理：这里采用增量沉淀，珍藏用户亲口分享的人生故事、亲手做的器物作品、重要随笔与思想，以及和助理之间有温度的共同记忆，绝不因时间久远而剪枝。）",
         ),
     ]
 
@@ -534,17 +558,17 @@ class KnowledgeMemoryManager:
                     p.parent.mkdir(parents=True, exist_ok=True)
                     p.write_text(render_frontmatter(pmeta, body), encoding="utf-8")
                 self._meta["assistant_page_seeded"] = True
-            elif not loaded.get("assistant_page_seeded"):
-                # One-time gentle migration for existing memory trees: add assistant.md if absent
-                ap = self._pages_dir / "assistant.md"
-                if not ap.exists():
-                    for rel, pmeta, body in _default_seed_pages():
-                        if rel == "assistant.md":
-                            ap.write_text(render_frontmatter(pmeta, body), encoding="utf-8")
-                            break
-                self._meta["assistant_page_seeded"] = True
+                self._meta["stories_page_seeded"] = True
             else:
-                self._meta["assistant_page_seeded"] = True
+                # One-time gentle migrations for existing memory trees: add missing core pages without touching existing files
+                seed_by_rel = {rel: (pmeta, body) for rel, pmeta, body in _default_seed_pages()}
+                for rel, flag_key in (("assistant.md", "assistant_page_seeded"), ("stories.md", "stories_page_seeded")):
+                    if not loaded.get(flag_key):
+                        dst = self._pages_dir / rel
+                        if not dst.exists() and rel in seed_by_rel:
+                            pmeta, body = seed_by_rel[rel]
+                            dst.write_text(render_frontmatter(pmeta, body), encoding="utf-8")
+                    self._meta[flag_key] = True
 
             self._save_meta_locked()
             self._rebuild_index_locked()
@@ -603,7 +627,7 @@ class KnowledgeMemoryManager:
                     entry.pop("body", None)
                 entries.append(entry)
             # Sort core pages first, then alphabetical by branch/path
-            core_order = {"people.md": 0, "projects.md": 1, "commitments.md": 2, "assistant.md": 3, "profile.md": 4}
+            core_order = {p: i for i, p in enumerate(CORE_MEMORY_PAGES)}
             entries.sort(key=lambda e: (core_order.get(e["path"], 10), e["branch"], e["path"]))
             return entries
 
@@ -838,6 +862,8 @@ class KnowledgeMemoryManager:
             existing = self._read_page_entry_locked(norm, target)
             if actor != "user" and existing.get("locked"):
                 raise ValueError(f"页面 {norm} 已锁定，自动整理禁止归档")
+            if actor != "user" and norm == "stories.md":
+                raise ValueError("核心故事页 stories.md 采用增量沉淀策略，自动整理禁止归档")
             self._create_snapshot_locked(f"archive_{Path(norm).stem}")
             ym = datetime.now().strftime("%Y-%m")
             arc_dir = self._archive_dir / ym
@@ -1377,7 +1403,7 @@ class KnowledgeMemoryManager:
                 f"### `{p['path']}` | title={p['title']} | scope={p['scope']} | chars={p['chars']}"
                 f"{' [NEEDS_SPLIT]' if p.get('needs_split') else ''}\n{body_preview}"
             )
-            if total_chars + len(blk) > 18_000:
+            if total_chars + len(blk) > 22_000:
                 continue
             existing_blocks.append(blk)
             total_chars += len(blk)
@@ -1387,30 +1413,83 @@ class KnowledgeMemoryManager:
             delta_json = delta_json[:42_000] + "\n... (truncated)"
 
         en = is_english()
-        lang_hint = "Write clean, concise English." if en else "请使用简洁、自然、高密度的简体中文编写。"
+        if en:
+            locked_note_en = f"\n- Strictly NEVER modify locked pages: {', '.join(locked_paths)}" if locked_paths else ""
+            return f"""You are Swarmunity's Personal Knowledge Memory Refresher.
+Your job is to update `data/memory/pages/` based on the latest global state snapshot using TWO distinct strategies:
+- **Work pages (`projects.md`, `commitments.md`)**: Whole-page **Refresh & Prune** (coarse, crisp, active forgetting).
+- **Personal stories & shared memories (`stories.md`, `stories/<slug>.md`)**: **Preserve & Merge** (incremental preservation — NEVER prune due to age!).
+
+Do NOT call external tools. Output strictly valid JSON matching the schema. Write clean, concise English.
+
+[Core Rules: Separate Work Pruning from Permanent Story Preservation]
+1. **Work Pages (`projects.md` / `commitments.md`) — Whole-Page Refresh & Active Pruning**:
+   - Rewrite target work pages as a crisp current-state snapshot, NOT an append-only changelog.
+   - Actively delete completed, expired, superseded items, or one-off work hiccups (no "recently completed archive" dump).
+   - **Strictly FORBID transient work noise**:
+     * NO commit hashes, PR numbers, OTA/package build numbers, or single-run sample filenames.
+     * NO minute-level timestamps, message counts (e.g. "102 mails"), or ephemeral daily errands.
+     * NO transient runtime/network/API/proxy/SSH errors or one-off cleanup chores — live dashboard cards already show runtime state.
+     * NO duplicating coding-style preferences from `style_memory`, and NO copying developer rules from `AGENTS.md` / system prompts.
+2. **Personal Stories & Shared Memories (`stories.md`) — Preserve & Merge (NEVER Prune Old Stories!)**:
+   - Dedicated permanent home for: life experiences & turning points shared directly by the user, handcrafted artifacts/creations/works, important essays & personal philosophy, deep friendships & past memories, and warm shared milestones/memorable moments with the assistant.
+   - **HARD IRON RULE**: When updating `stories.md`, **NEVER delete existing personal stories or shared memories that remain true** — never treat previously shared stories as "outdated logs" or "trivial anecdotes"!
+   - Only append newly shared stories, merge duplicate wording, or condense/split into `stories/<slug>.md` when the page approaches its size limit, so the user never has to repeat the same personal story twice.
+3. **Per-Page Responsibilities & Size Budgets (6 Core Pages)**:
+   - **`people.md` (target 250~700 chars)**: Pure stable rolodex — at most 2 concise bullets per person (identity/address/assistant + relationship & communication traits/boundaries). **Preserve stable long-term personal traits** (e.g., high-school classmate, department/org, typical work-rest schedule) and never wash them out as transient info. Still **forbid** "current mainline", last-message logs, one-off reminders, or short-term project status.
+   - **`projects.md` (target 400~1000 chars)**: Only **currently active mainline projects**, 1~2 sentences each (stage + core direction/main blocker). Delete finished or long-dormant work.
+   - **`commitments.md` (target 150~500 chars)**: Only real cross-person/cross-session promises, waiting-on replies, or major user-held items (typically 3~8 items). Never copy every `waiting_input` card from the dashboard. Delete once closed.
+   - **`assistant.md` (target 250~550 chars)**: Distilled long-term identity & rapport — concise origin/role, 3~5 durable collaboration principles distilled from user corrections, and 1-sentence impressions of peer assistants.
+   - **`profile.md` (target 200~500 chars)**: Long-term stable objective background (handles/identifiers, communication tone baseline, education/career roots, enduring hobbies/preferences). Do not duplicate `assistant.md` or `stories.md`.
+   - **`stories.md` (target 400~1500 chars, Preserve & Merge)**: User-shared life stories, handcrafted works/artifacts, key essays/ideas, cherished past relationships, and warm shared milestones with the assistant. If exceeding single-page budget, split by theme into `stories/<slug>.md` rather than deleting older entries.
+4. **Split-on-Grow (only when truly large)**:
+   - Split subpages (`people/<slug>.md`, `projects/<slug>.md`, `stories/<slug>.md`) only when marked `[NEEDS_SPLIT]` or when `stories.md` exceeds its single-page budget; keep the 6 core pages tidy otherwise.
+5. **Boundaries & Security Red Lines**:
+   - Attach compact provenance tags where helpful (`[src:owner]`, `[src:a2a]`, `[src:session]`) without spamming timestamps.
+   - **NEVER record a peer's A2A proposal as "approved by the user"**. **NEVER write plaintext passwords, SSH credentials, API keys, tokens, or internal secrets!**{locked_note_en}
+   - Default `scope` is `assistant_only` (preserve existing non-default scope on existing pages).
+
+[Current L1 Index (`INDEX.md`)]
+{index_md}
+
+[Current Existing Pages (Refresh & Prune work pages; Preserve & Merge `stories.md` — NEVER delete existing true stories)]
+{chr(10).join(existing_blocks)}
+
+[Latest Global State Snapshot]
+{delta_json}
+"""
+
         locked_note = f"\n- 严格禁止修改已锁定页面：{', '.join(locked_paths)}" if locked_paths else ""
 
         return f"""你是 Swarmunity 的个人知识档案刷新器（Knowledge Memory Refresher）。
-你的任务是基于最新全局状态，把 `data/memory/pages/` **整页刷新重撰**成简洁、粗粒度、一眼扫完的当前状态档案。
-不要调用任何外部工具！只输出符合 JSON Schema 的严格 JSON。{lang_hint}
+你的任务是基于最新全局状态更新 `data/memory/pages/`，**严格区分两套策略**：
+- **工作事务页（`projects.md` / `commitments.md`）**：采用「**整页刷新、宁粗勿细、主动遗忘（Refresh & Prune）**」；
+- **个人故事页（`stories.md` 及 `stories/<slug>.md`）**：采用「**增量沉淀 + 去重凝练（Preserve & Merge），严禁因时间久远而剪枝！**」。
 
-【核心铁律：宁粗勿细、整页刷新、主动遗忘（Refresh & Prune, NOT Append）】
-1. **整页刷新而非增量堆叠**：
-   - 每次整理都是对目标页面的**整页覆写刷新**（当前状态快照），绝不是往旧页面末尾不断追加历史流水账！
-   - 凡是**已经办完、已过期、被新进展取代、或只是某天的一次性插曲**，请直接从正文里**果断删掉**（不要写“近期已完结归档”垃圾桶）。
-2. **严禁记录过细噪声（宁缺毋滥）**：
-   - ❌ **禁止**写具体 commit hash、PR 编号、OTA 版本号、安装包编号、具体样本文件名（如 `35_戒指05`）。
-   - ❌ **禁止**写精确到分钟的时间、消息条数统计（如“累计 102 封”）、单日行程趣事（如“某天去海边”）。
-   - ❌ **禁止**写临时运行/网络故障和一次性杂务（如“API 报错”“代理断连”“SSH 卡死”“清理磁盘/临时会话”）——工作台实时卡片已展示现场，不进长期记忆。
-   - ❌ **禁止**重复写入「思维镜像 (`style_memory`)」的编码偏好，也不要抄写 `AGENTS.md`/系统提示词里的开发规则（如 `file:///` 链接格式、不杀 `3722`）。
-3. **各页职责与严格字数预算（短、粗、稳）**：
-   - **`people.md`（目标 250~700 字）**：纯稳定人脉档案，每人最多 2 个短要点——「身份/地址/助理」「关系与沟通特点/禁忌」；**严禁写「当前主线」、最近一次往来、单次提醒或短期进度**（进行中的项目归 `projects.md`，跨人约定/等回复归 `commitments.md`）。
+不要调用任何外部工具！只输出符合 JSON Schema 的严格 JSON。请使用简洁、自然、高密度的简体中文编写。
+
+【核心铁律：工作噪声果断剪枝，个人故事永久沉淀】
+1. **工作页（`projects.md` / `commitments.md`）— 整页刷新、主动遗忘（Refresh & Prune）**：
+   - 每次整理都是对工作页面的**整页覆写刷新**（当前状态快照），绝不是往旧页面末尾不断追加历史流水账！
+   - 凡是**已经办完、已过期、被新进展取代、或只是某天的一次性工作插曲**，请直接从工作页正文里**果断删掉**（不要写“近期已完结归档”垃圾桶）。
+   - ❌ **严禁记录过细工作噪声（宁缺毋滥）**：
+     * **禁止**写具体 commit hash、PR 编号、OTA 版本号、安装包编号、单次跑图样本文件名（如 `35_戒指05`）。
+     * **禁止**写精确到分钟的时间、消息条数统计（如“累计 102 封”）、临时杂务。
+     * **禁止**写临时运行/网络故障和一次性杂务（如“API 报错”“代理断连”“SSH 卡死”“清理磁盘/临时会话”）——工作台实时卡片已展示现场，不进长期记忆。
+     * **禁止**重复写入「思维镜像 (`style_memory`)」的编码偏好，也不要抄写 `AGENTS.md`/系统提示词里的开发规则（如 `file:///` 链接格式、不杀 `3722`）。
+2. **个人故事页（`stories.md`）— 增量沉淀 + 去重凝练（Preserve & Merge，严禁剪枝！）**：
+   - 专门永久承接：用户亲口分享过的人生经历与转折点、亲手做的器物/作品、重要随笔与思想、深层情感/老友往事（如重要友人、难忘岁月），以及和助理之间有温度的共同记忆/名场面。
+   - **硬性铁律**：刷新 `stories.md` 时，**严禁删除已有且仍然真实的个人故事或共同记忆**！绝不能把“之前聊过的事”当成过时流水账或“零碎趣事”洗掉！
+   - 仅允许**补充新故事、合并重复表述、或在真正冗长时凝练文字/按主题拆分为 `stories/<slug>.md`**，确保用户亲口讲过的事永远不用再讲第二遍。
+3. **6 张核心页职责与字数预算**：
+   - **`people.md`（目标 250~700 字）**：纯稳定人脉档案，每人最多 2 个短要点——「身份/地址/助理」「关系与沟通特点/禁忌」；**务必保留稳定的长期个人特征（如高中同学、所在部门/机构、典型作息习惯等），切勿误当成临时信息洗掉**；仍**严禁写「当前主线」、最近一次往来、单次提醒或短期进度**（进行中的项目归 `projects.md`，跨人约定/等回复归 `commitments.md`）。
    - **`projects.md`（目标 400~1000 字）**：只列**当前仍在推进的主线项目**，每项目 **1~2 句话**（当前阶段 + 核心方向/主要卡点）；已收尾或长期休眠的直接删除。
    - **`commitments.md`（目标 150~500 字）**：只记**跨人/跨会话的真正约定、在等谁回复、或用户明确挂起的大事项**（一般 3~8 条）；**绝不要**把工作台所有 `waiting_input` 会话卡逐条抄过来！已闭环直接删除。
-   - **`assistant.md`（目标 250~550 字）**：只沉淀**提炼后的长期有效特质**——简明诞生与定位、3~5 条经用户纠偏沉淀下来的相处原则（把具体事例抽象成原则，删掉零碎趣事和计数）、每人 1 句的外联助理印象。
-   - **`profile.md`（目标 150~350 字）**：只留 3~5 条跨项目长期稳定的客观背景（代号、沟通风格底色、少量个人兴趣），不与 `assistant.md` 重复。
+   - **`assistant.md`（目标 250~550 字）**：只沉淀**提炼后的长期有效特质**——简明诞生与定位、3~5 条经用户纠偏沉淀下来的相处原则（把具体事例抽象成原则，删掉计数）、每人 1 句的外联助理印象；有温度的共同名场面可沉淀到 `stories.md`。
+   - **`profile.md`（目标 200~500 字）**：留存跨项目长期稳定的客观背景（常用代号、沟通风格底色、教育与职业渊源、长期稳定兴趣），不与 `assistant.md` / `stories.md` 重复。
+   - **`stories.md`（目标 400~1500 字，Preserve & Merge 增量珍藏）**：珍藏用户亲口分享的人生经历、亲手做的器物作品、重要文章与思想、老友往事及与助理的共同里程碑；**严禁删减已有真实故事**，超过单页预算时按主题拆分为 `stories/<slug>.md`。
 4. **可扩展分裂（仅在真正庞大时使用）**：
-   - 仅当某页标记 `[NEEDS_SPLIT]` 时才拆分子页（如 `people/<slug>.md`、`projects/<slug>.md`）；平时保持 5 张核心页短小精悍，不要为杂事乱建文件。
+   - 仅当某页标记 `[NEEDS_SPLIT]` 或 `stories.md` 超过单页预算时才拆分子页（如 `people/<slug>.md`、`projects/<slug>.md`、`stories/<slug>.md`）；平时保持 6 张核心页整洁，不要为杂事乱建文件。
 5. **立场边界与安全红线**：
    - 关键条目末尾可附极简溯源标（如 `[src:owner]`、`[src:a2a]`、`[src:session]`），不必在每句里堆砌日期。
    - **严禁把对方站内信里的提议写成“用户已拍板”**；**严禁写入任何明文密码、SSH 口令、API Key、Token 或内网凭证！**{locked_note}
@@ -1419,7 +1498,7 @@ class KnowledgeMemoryManager:
 【当前 L1 总目录 (`INDEX.md`)】
 {index_md}
 
-【当前已有页面内容（供去重与刷新参考，过时/过细内容请直接精简删除）】
+【当前已有页面内容（工作页过时/过细内容请果断精简；`stories.md` 已有真实故事必须完整保留并增量合并！）】
 {chr(10).join(existing_blocks)}
 
 【最新全局状态快照】

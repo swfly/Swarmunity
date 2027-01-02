@@ -4654,11 +4654,17 @@ textarea[rows="1"]::placeholder,
   gap: 4px;
 }
 .km-tree-branch {
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
   color: var(--text-muted);
   padding-left: 4px;
+}
+.km-tree-branch.is-stories {
+  color: var(--amber);
 }
 .km-page-btn {
   text-align: left;
@@ -4669,8 +4675,20 @@ textarea[rows="1"]::placeholder,
   color: var(--text);
   cursor: pointer;
 }
+.km-page-btn.is-stories {
+  border-color: color-mix(in srgb, var(--amber) 24%, transparent);
+  background: color-mix(in srgb, var(--amber) 5%, transparent);
+}
 .km-page-btn.is-active {
   border-color: var(--amber);
+  background: var(--amber-bg, rgba(245, 158, 11, 0.12));
+}
+.km-preserve-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--amber);
+  border-color: var(--amber-border);
   background: var(--amber-bg, rgba(245, 158, 11, 0.12));
 }
 .km-page-btn.is-disabled {

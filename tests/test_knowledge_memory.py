@@ -9,6 +9,8 @@ from fastapi.testclient import TestClient
 
 from zhongling import ui_server as ui
 from zhongling.knowledge_memory import (
+    CORE_BRANCH_LABELS,
+    CORE_MEMORY_PAGES,
     MAX_INDEX_CHARS,
     MAX_PAGE_CHARS,
     KnowledgeMemoryManager,
@@ -24,9 +26,11 @@ def test_knowledge_memory_seed_crud_search_archive_and_snapshot_restore(tmp_path
         start_background=False,
     )
     snap0 = mgr.get_snapshot()
-    assert snap0["page_count"] == 5
+    assert snap0["page_count"] == 6
     paths = [p["path"] for p in snap0["pages"]]
-    assert paths == ["people.md", "projects.md", "commitments.md", "assistant.md", "profile.md"]
+    assert paths == ["people.md", "projects.md", "commitments.md", "assistant.md", "profile.md", "stories.md"]
+    assert tuple(paths) == CORE_MEMORY_PAGES
+    assert "stories" in CORE_BRANCH_LABELS
     assert len(snap0["index_md"]) <= MAX_INDEX_CHARS
 
     # Create nested split page (Split-on-Grow)
@@ -204,7 +208,7 @@ def test_memory_rest_api_routes(tmp_path: Path, monkeypatch):
     client = TestClient(ui.app)
 
     r0 = client.get("/api/memory")
-    assert r0.status_code == 200 and r0.json()["page_count"] == 5
+    assert r0.status_code == 200 and r0.json()["page_count"] == 6
 
     # Deleting assistant.md must NOT resurrect it on manager re-init
     assert mgr.delete_page("assistant.md") is True
@@ -303,3 +307,80 @@ def test_hydrate_collectors_avoid_truncation_and_peer_drowning(tmp_path: Path):
     assert "L2 误差降低 18%" in ho_blob
     assert "补跑 Bistro 场景消融实验" in ho_blob
     assert "请遵守严格格式" not in ho_blob
+
+
+def test_stories_core_branch_preservation_and_bilingual_prompts(tmp_path: Path, monkeypatch):
+    # Pre-create an existing memory tree that already has a hand-authored stories.md (must NEVER be overwritten!)
+    mem_dir = tmp_path / "memory"
+    pages_dir = mem_dir / "pages"
+    pages_dir.mkdir(parents=True)
+    (pages_dir / "people.md").write_text(
+        "---\ntitle: 人脉档案\nsummary: 联系人\nenabled: true\nscope: assistant_only\nlocked: false\ntags: [people]\n---\n\n- 老友 A：高中同学，典型夜猫子作息。\n",
+        encoding="utf-8",
+    )
+    precious_story = (
+        "---\n"
+        "title: 人生片段与共同记忆\n"
+        "summary: 珍藏用户亲手分享的人生经历与作品\n"
+        "enabled: true\n"
+        "scope: assistant_only\n"
+        "locked: false\n"
+        "tags: []\n"
+        "updated_at: 2027-01-02T01:22:35.523683Z\n"
+        "---\n\n"
+        "## 器物与生活\n"
+        "- **手搓工业铝型材电吉他**：3D 打印卡双轨拾音器与琴桥，平时爱练《Room 335》 `[src:owner]`。\n"
+    )
+    (pages_dir / "stories.md").write_text(precious_story, encoding="utf-8")
+
+    mgr = KnowledgeMemoryManager(
+        memory_dir=mem_dir,
+        data_dir=tmp_path,
+        start_background=False,
+    )
+
+    # 1. Existing stories.md content is preserved verbatim and indexed in INDEX.md
+    story_page = mgr.get_page("stories.md")
+    assert story_page["branch"] == "stories"
+    assert story_page["title"] == "人生片段与共同记忆"
+    assert "手搓工业铝型材电吉他" in story_page["body"]
+    idx_md, _ = mgr.get_index_prompt()
+    assert "`stories.md`" in idx_md
+    assert "人生片段与共同记忆" in idx_md
+
+    # 2. Automated hydrator is forbidden from archiving stories.md
+    with pytest.raises(ValueError, match="禁止归档"):
+        mgr.archive_page("stories.md", reason="auto prune", actor="hydrator")
+
+    # 3. Chinese refresh prompt distinguishes Work Refresh&Prune vs Stories Preserve&Merge + relaxed budgets
+    monkeypatch.setattr("zhongling.knowledge_memory.is_english", lambda: False)
+    zh_prompt = mgr._build_hydration_prompt({"assistant_chat": ["[2027-01-02 user] 聊起当年做的铝型材吉他"]})
+    assert "stories.md" in zh_prompt
+    assert "Preserve & Merge" in zh_prompt
+    assert "400~1500" in zh_prompt
+    assert "200~500" in zh_prompt
+    assert "严禁删除已有且仍然真实的个人故事" in zh_prompt
+    assert "stories/<slug>.md" in zh_prompt
+    assert "高中同学" in zh_prompt
+    assert "手搓工业铝型材电吉他" in zh_prompt
+
+    # 4. English refresh prompt also carries Preserve & Merge, budgets, and stable people traits
+    monkeypatch.setattr("zhongling.knowledge_memory.is_english", lambda: True)
+    en_prompt = mgr._build_hydration_prompt({"assistant_chat": ["[2027-01-02 user] shared my aluminum guitar story"]})
+    assert "Preserve & Merge" in en_prompt
+    assert "stories.md" in en_prompt
+    assert "400~1500" in en_prompt
+    assert "200~500" in en_prompt
+    assert "NEVER delete existing personal stories" in en_prompt
+    assert "stories/<slug>.md" in en_prompt
+    assert "Preserve stable long-term personal traits" in en_prompt
+
+    # 5. Subpage stories/<slug>.md works and inherits branch="stories"
+    sub = mgr.upsert_page(
+        "stories/music-gear.md",
+        title="乐器与手作",
+        summary="手工电吉他与乐器折腾记",
+        body="- 铝型材电吉他与 Room 335 练习笔记 [src:owner]",
+    )
+    assert sub["branch"] == "stories"
+    assert mgr.search_pages("Room 335")
