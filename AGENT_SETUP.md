@@ -50,10 +50,10 @@
   - `node_id`（中继管理员分配的节点识别码）
   - `tunnel_secret`（隧道连接密钥）
 
-### 4) 后台运行方式
-- **Windows**：直接用 `start.bat` 启动（可选创建开机自启快捷方式）。
-- **Linux**：询问是否直接配好 `systemd` 服务（开机自启 + 崩溃自动拉起），还是先用 `./start.sh` 前台跑。
-- **macOS**：用 `./start.sh` 启动（或按需配置 `launchd`）。
+### 4) 后台运行与一键启动方式
+- **Windows**：用 `start.bat` 启动，装完后可帮用户生成**桌面快捷方式**与**开机自启**。
+- **macOS**：支持访达双击 `start.command` 或终端 `./start.sh` 启动，装完后可帮用户在桌面生成一键启动器（`Swarmunity.command` / `Swarmunity.app`）或配置 `LaunchAgents` 开机自启。
+- **Linux**：询问是否直接配好 `systemd` 服务（开机自启 + 崩溃自动拉起），还是先用 `./start.sh` 启动（桌面环境可选生成 `Swarmunity.desktop` 快捷方式）。
 
 ---
 
@@ -152,8 +152,41 @@ Linux/macOS 务必收紧权限：`chmod 600 relay.json`。
 ## Step 4：启动与后台常驻配置
 
 ### Windows
-- 前台/桌面启动：运行 `start.bat`（或 `.\.venv\Scripts\python.exe run.py`）。
-- 重启全部服务：`restart.bat`（注意：如果当前你自身就是跑在 Swarmunity `3722` Daemon 里的会话，**严禁杀 `3722`**）。
+- 前台/桌面启动：双击 `start.bat`（自动优先使用 `.venv\Scripts\python.exe`）。
+- 重启全部服务：双击 `restart.bat`（注意：如果当前你自身就是跑在 Swarmunity `3722` Daemon 里的会话，**严禁杀 `3722`**）。
+
+### macOS
+- **双击启动（适合不熟悉终端的用户）**：先执行一次 `chmod +x start.sh restart.sh start.command`，之后用户在访达（Finder）里直接双击 `start.command` 即可启动并自动打开浏览器（终端也可运行 `./start.sh`，重启运行 `./restart.sh`）。
+- **开机自启（推荐 `LaunchAgents`）**：
+  1. 先查 `which codex node agy`，把 Homebrew（`/opt/homebrew/bin` 或 `/usr/local/bin`）、Node/nvm 与 Agent CLI 目录拼进 `PATH`。
+  2. 写入 `~/Library/LaunchAgents/com.swarmunity.node.plist`（将 `<INSTALL_DIR>`、`<USER_HOME>`、`<EXTRA_PATH>` 替换为实际路径）：
+     ```xml
+     <?xml version="1.0" encoding="UTF-8"?>
+     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+     <plist version="1.0">
+     <dict>
+       <key>Label</key><string>com.swarmunity.node</string>
+       <key>WorkingDirectory</key><string><INSTALL_DIR></string>
+       <key>ProgramArguments</key>
+       <array>
+         <string><INSTALL_DIR>/.venv/bin/python</string>
+         <string><INSTALL_DIR>/run.py</string>
+         <string>--no-browser</string>
+       </array>
+       <key>EnvironmentVariables</key>
+       <dict>
+         <key>HOME</key><string><USER_HOME></string>
+         <key>PYTHONUNBUFFERED</key><string>1</string>
+         <key>PATH</key><string><EXTRA_PATH>:<INSTALL_DIR>/.venv/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+       </dict>
+       <key>RunAtLoad</key><true/>
+       <key>KeepAlive</key><true/>
+       <key>StandardOutPath</key><string><INSTALL_DIR>/data/launchd.out.log</string>
+       <key>StandardErrorPath</key><string><INSTALL_DIR>/data/launchd.err.log</string>
+     </dict>
+     </plist>
+     ```
+  3. 加载生效：`launchctl unload ~/Library/LaunchAgents/com.swarmunity.node.plist 2>/dev/null || true && launchctl load -w ~/Library/LaunchAgents/com.swarmunity.node.plist`。
 
 ### Linux（推荐 `systemd` 常驻）
 1. 先查 `which codex node agy`，把它们所在目录拼进 `Environment=PATH=...`（避免 `systemd` 找不到 `codex` / `node`！）。
@@ -200,3 +233,16 @@ Linux/macOS 务必收紧权限：`chmod 600 relay.json`。
    - 本地访问地址：`http://127.0.0.1:3721`
    - 若配了公网中继：给出公网入口 URL 与 `node_id`，并提醒用户**首次公网登录后去 `⚙ 设置 → 🔐 远程连接密码` 自助修改网页登录密码**；
    - 若定制了专属角色：附上立绘预览路径，并告知用户以后随时可在 **`⚙ 设置 → 🎭 角色包`** 一键导出 `.swarmpack.zip` 备份或分享给朋友！
+6. **装完后主动询问「桌面一键快捷方式 / 开机自启」（重要！）**：
+   - **不要假设用户熟悉终端、Python 或批处理脚本！** 完成上述验收汇报后，务必主动用一句简短的话询问用户：
+     > 「要不要我顺手帮你生成一个**桌面一键启动快捷方式**（以后直接双击就能打开，不用敲命令），以及要不要配**开机自动启动**？」
+   - 若用户同意，按当前操作系统直接帮他创建并验证：
+     - **Windows**：
+       - **桌面快捷方式**：用 PowerShell `WScript.Shell` 在 `[Environment]::GetFolderPath('Desktop')` 生成 `Swarmunity.lnk`，`TargetPath` 指向 `<INSTALL_DIR>\start.bat`（或用 `pythonw.exe` 静默无黑框启动 `run.py`），`WorkingDirectory` 设为 `<INSTALL_DIR>`；
+       - **开机自启**（可选）：在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Swarmunity.lnk` 创建静默自启快捷方式（目标 `pythonw.exe`，参数 `run.py --no-browser`，工作目录 `<INSTALL_DIR>`）。
+     - **macOS**：
+       - **桌面一键启动器**：在 `~/Desktop/Swarmunity.command` 生成可执行启动脚本（`chmod +x`，先切到 `<INSTALL_DIR>` 调用 `start.sh`）——或者用 `osacompile` 在桌面 / `/Applications` 生成原生 `Swarmunity.app`（双击后台拉起服务并打开 `http://127.0.0.1:3721`，不会留着黑窗口）；
+       - **开机自启**（可选）：按 Step 4 的 `LaunchAgents` 模板写入并加载 `~/Library/LaunchAgents/com.swarmunity.node.plist`。
+     - **Linux 桌面**：
+       - **桌面快捷方式**：写入 `~/Desktop/Swarmunity.desktop`（`Exec=<INSTALL_DIR>/start.sh`、`Terminal=false` 或 `true`）并 `chmod +x`；
+       - **开机自启**（可选）：按 Step 4 配置 `systemd` 服务。

@@ -140,7 +140,37 @@ echo "  2. Run: ./start.sh"
 START_SH = """#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-exec .venv/bin/python run.py --no-browser "$@"
+if [ -x ".venv/bin/python" ]; then
+  exec .venv/bin/python run.py --no-browser "$@"
+elif command -v python3 >/dev/null 2>&1; then
+  exec python3 run.py --no-browser "$@"
+else
+  exec python run.py --no-browser "$@"
+fi
+"""
+
+RESTART_SH = """#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+if [ -x ".venv/bin/python" ]; then
+  exec .venv/bin/python run.py --restart --no-browser "$@"
+elif command -v python3 >/dev/null 2>&1; then
+  exec python3 run.py --restart --no-browser "$@"
+else
+  exec python run.py --restart --no-browser "$@"
+fi
+"""
+
+START_COMMAND = """#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+if [ -x ".venv/bin/python" ]; then
+  exec .venv/bin/python run.py "$@"
+elif command -v python3 >/dev/null 2>&1; then
+  exec python3 run.py "$@"
+else
+  exec python run.py "$@"
+fi
 """
 
 SYSTEMD_EXAMPLE = """[Unit]
@@ -376,6 +406,8 @@ def collect_kit_files(relay_url: str = "", relay_alt_url: str = "") -> dict[str,
     )
     files["install.sh"] = (INSTALL_SH.encode("utf-8"), 0o755)
     files["start.sh"] = (START_SH.encode("utf-8"), 0o755)
+    files["restart.sh"] = (RESTART_SH.encode("utf-8"), 0o755)
+    files["start.command"] = (START_COMMAND.encode("utf-8"), 0o755)
     files["swarmunity.service.example"] = (SYSTEMD_EXAMPLE.encode("utf-8"), 0o644)
     files["install.bat"] = (INSTALL_BAT.replace("\n", "\r\n").encode("utf-8"), 0o644)
     files["start.bat"] = (START_BAT.replace("\n", "\r\n").encode("utf-8"), 0o644)

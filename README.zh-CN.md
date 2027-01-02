@@ -11,10 +11,10 @@
 > 拉取代码（或解压部署包）后，直接打开你的 Agent（**Codex / agy / Claude Code / OpenCode / Kiro**），对它说：
 >
 > ```text
-> 请阅读 AGENT_SETUP.md，按里面的步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）与中继接入。
+> 请阅读 AGENT_SETUP.md，按里面的步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）、中继接入，并在装完后帮我配好桌面快捷方式或开机自启。
 > ```
 >
-> Agent 会自动探测你的本机环境、安装 Python 依赖、按你的喜好现场捏角色/画透明底立绘（或导入 `.swarmpack.zip`）、配置公网中继与自启动，并做完端到端实测再交给你。
+> Agent 会自动探测你的本机环境、安装 Python 依赖、按你的喜好现场捏角色/画透明底立绘（或导入 `.swarmpack.zip`）、配置公网中继并做完端到端实测；装完后还会主动询问是否帮你生成**桌面一键启动快捷方式**或**开机自启**（覆盖 Windows / macOS / Linux），以后不用再碰命令行。
 
 Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 **`Kiro CLI`** 四个无头 Agent 引擎统一进一套桌面端 + 手机端 Web 指挥台（内置 **简体中文 / English** 一键切换），把单兵 Agent 调度进化为真正的 **Swarm + Community**：支持零知识**端到端加密（Strict E2EE）**、多人协作 Session、跨引擎无损交接、助理间站内信与 OTA 安全的社区插件生态。
 
@@ -60,6 +60,11 @@ python -m venv .venv
 pip install -r requirements.txt
 python run.py
 ```
+也可直接使用内置的跨平台一键启动脚本（会自动优先使用 `.venv`）：
+- **Windows**：双击 `start.bat`（重启双击 `restart.bat`）
+- **macOS**：在访达（Finder）里直接双击 `start.command`，或终端执行 `./start.sh`（重启 `./restart.sh`）
+- **Linux**：终端执行 `./start.sh`（重启 `./restart.sh`）
+
 浏览器打开 `http://127.0.0.1:3721`。
 
 ### 3. 接入公网中继（可选）
