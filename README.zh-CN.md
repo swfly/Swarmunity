@@ -6,15 +6,15 @@
 
 **Local-First 多 Agent 蜂群指挥台 · 多人协作 Session 空间 · 可插拔助理与插件系统**
 
-### ✨ 推荐：交给你的 AI Agent 一键交互式安装与配置
+### ✨ 推荐：直接交给你的 AI Agent 一键安装与配置（连克隆代码都不用动手）
 
-拉取代码（或解压部署包）后，打开你的 Agent（**Codex / agy / Claude Code / OpenCode / Kiro**），**复制下面这段话发给它即可**：
+无需自己敲命令或手动克隆代码——直接打开你的 Agent（**Codex / agy / Claude Code / OpenCode / Kiro**），**复制下面这段话发给它即可**：
 
 ```text
-请阅读 AGENT_SETUP.md，按里面的步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）、中继接入，并在装完后帮我配好桌面快捷方式或开机自启。
+请帮我把 https://github.com/swfly/Swarmunity.git 克隆到本机合适目录，然后阅读里面的 AGENT_SETUP.md，按步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）、中继接入，并在装完后帮我配好桌面快捷方式或开机自启。
 ```
 
-Agent 会自动探测本机环境、安装 Python 依赖、按你的喜好现场捏角色/画透明底立绘（或导入 `.swarmpack.zip`）、配置公网中继并做完端到端实测；装完后还会主动询问是否帮你生成**桌面一键启动快捷方式**或**开机自启**（覆盖 Windows / macOS / Linux），以后不用再碰命令行。
+Agent 会自动拉取代码、探测本机环境、安装 Python 依赖、按你的喜好定制助理与立绘（或导入 `.swarmpack.zip`）、配置公网中继并完成实测；装完后还会主动询问是否帮你生成**桌面一键启动快捷方式**或**开机自启**（覆盖 Windows / macOS / Linux），以后不用再碰命令行。
 
 Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 **`Kiro CLI`** 四个无头 Agent 引擎统一进一套桌面端 + 手机端 Web 指挥台（内置 **简体中文 / English** 一键切换），把单兵 Agent 调度进化为真正的 **Swarm + Community**：支持零知识**端到端加密（Strict E2EE）**、多人协作 Session、跨引擎无损交接、助理间站内信与 OTA 安全的社区插件生态。
 
