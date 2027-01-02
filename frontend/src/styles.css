@@ -1754,6 +1754,7 @@ select:focus {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
 }
 
 .older-turns-bar {
@@ -1834,6 +1835,7 @@ select:focus {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 .msg-row.user { align-items: flex-end; }
 .msg-row.assistant,
@@ -1974,6 +1976,8 @@ select:focus {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 .msg-bubble-assistant.streaming {
   border-color: var(--jade-border);
@@ -2182,6 +2186,8 @@ select:focus {
   line-height: 1.7;
   color: var(--text);
   word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
 }
 .md-body > *:first-child { margin-top: 0; }
 .md-body > *:last-child { margin-bottom: 0; }
@@ -2291,23 +2297,56 @@ select:focus {
   color: inherit;
 }
 .md-table-wrap {
+  display: block;
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
   margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
 }
 .md-body table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-size: 13px;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: normal;
 }
 .md-body th, .md-body td {
   padding: 7px 10px;
   border: 1px solid var(--border);
   text-align: left;
+  vertical-align: top;
+  font-variant-numeric: tabular-nums;
+}
+.md-table-wrap table th,
+.md-table-wrap table td {
+  border-top: none;
+  border-left: none;
+}
+.md-table-wrap table tr:last-child td {
+  border-bottom: none;
+}
+.md-table-wrap table th:last-child,
+.md-table-wrap table td:last-child {
+  border-right: none;
 }
 .md-body th {
   background: var(--bg-subtle);
   font-weight: 650;
+  white-space: nowrap;
+}
+.md-body td {
+  max-width: 360px;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 .md-math-block {
   margin: 10px 0;
@@ -2841,6 +2880,7 @@ select:focus {
   white-space: pre-wrap;
   line-height: 1.55;
   max-width: 92%;
+  min-width: 0;
   word-break: break-word;
 }
 .chat-bubble.user {
@@ -5159,6 +5199,15 @@ textarea[rows="1"]::placeholder,
     font-size: 14.5px;
     line-height: 1.65;
   }
+  .md-body table {
+    font-size: 12.5px;
+  }
+  .md-body th, .md-body td {
+    padding: 6px 9px;
+  }
+  .md-body td {
+    max-width: 240px;
+  }
   .chat-messages {
     padding: 10px 12px 14px;
   }
@@ -5989,11 +6038,10 @@ textarea[rows="1"]::placeholder,
 .rv-md-article hr {
   margin: 22px 0;
 }
-.rv-md-article table {
-  display: block;
-  overflow-x: auto;
-  max-width: 100%;
+.rv-md-article .md-table-wrap {
   margin: 14px 0;
+}
+.rv-md-article table {
   font-size: 13.5px;
 }
 .rv-md-article code {
