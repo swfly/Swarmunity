@@ -186,6 +186,16 @@ export default function App() {
   const [e2eeBlocked, setE2eeBlocked] = useState(null);
   const e2eeBlockedRef = useRef(false);
   const [healthInfo, setHealthInfo] = useState(null);
+  const [otaStatus, setOtaStatus] = useState(null);
+  const [relayNotice, setRelayNotice] = useState(null);
+  const [otaDelegating, setOtaDelegating] = useState(false);
+  const [dismissedNoticeKey, setDismissedNoticeKey] = useState(() => {
+    try {
+      return localStorage.getItem("zl_dismissed_relay_notice_v1") || "";
+    } catch (_) {
+      return "";
+    }
+  });
   const [syncText, setSyncText] = useState(() =>
     snapshot ? tr("同步最新状态…", "Syncing latest…") : tr("连接中…", "Connecting…")
   );
@@ -981,6 +991,16 @@ export default function App() {
           if (!cancelled && Array.isArray(sh?.hosts)) setSshHosts(sh.hosts);
         })
         .catch(() => {});
+      api("/api/update/status")
+        .then((st) => {
+          if (!cancelled && st && typeof st === "object") setOtaStatus(st);
+        })
+        .catch(() => {});
+      api("/api/relay/notice")
+        .then((rn) => {
+          if (!cancelled && rn && typeof rn === "object") setRelayNotice(rn.notice || null);
+        })
+        .catch(() => {});
       void healthPromise;
       void prefsPromise;
       const cid = sseClientIdRef.current;
@@ -1043,6 +1063,18 @@ export default function App() {
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("swarmunity:chat-refresh"));
         }
+      });
+      es.addEventListener("ota_update", (ev) => {
+        try {
+          const st = JSON.parse(ev.data || "{}");
+          if (st && typeof st === "object") setOtaStatus(st);
+        } catch (_) {}
+      });
+      es.addEventListener("relay_notice", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || "{}");
+          setRelayNotice(payload?.notice || null);
+        } catch (_) {}
       });
       es.onerror = () => setConnected(false);
       return () => {
@@ -3050,6 +3082,84 @@ export default function App() {
     healthInfo?.release_version || (healthInfo?.version ? `v${healthInfo.version}` : "")
   ).trim();
 
+  const updateAvailable = Boolean(otaStatus?.update_available);
+
+  const dismissRelayNotice = useCallback((noticeObj) => {
+    const key = String(noticeObj?.id || noticeObj?.target_version || "").trim();
+    if (!key) return;
+    setDismissedNoticeKey(key);
+    try {
+      localStorage.setItem("zl_dismissed_relay_notice_v1", key);
+    } catch (_) {}
+  }, []);
+
+  const handleDelegateOtaToAssistant = useCallback(
+    async (opts = {}) => {
+      if (otaDelegating) return;
+      setOtaDelegating(true);
+      try {
+        const res = await api("/api/update/delegate-assistant", {
+          method: "POST",
+          body: JSON.stringify({
+            target_version: opts?.targetVersion || otaStatus?.remote?.version || relayNotice?.target_version || "",
+            notes: opts?.notes || otaStatus?.remote?.notes || relayNotice?.body || "",
+          }),
+        });
+        if (res?.chat) {
+          lastChatMsgsSigRef.current = "";
+          applyChatState(res.chat);
+        }
+        setSettingsOpen(false);
+        if (relayNotice && relayNotice.kind === "ota_recommend") {
+          dismissRelayNotice(relayNotice);
+        }
+        if (isMobile) {
+          setJumpAssistantSeq((s) => s + 1);
+        } else {
+          setSelectedWorkId(null);
+          setSessionDetail(null);
+          setActiveExternalCollab(null);
+          setChatOpen(true);
+        }
+        toast(
+          tr(
+            "已交给常驻助理检查本机改动并规划安全更新",
+            "Delegated update check & safe upgrade to your resident assistant"
+          ),
+          "info"
+        );
+      } catch (err) {
+        toast(
+          tr(`交给助理更新失败：${err.message}`, `Failed to delegate update: ${err.message}`),
+          "warn"
+        );
+      } finally {
+        setOtaDelegating(false);
+      }
+    },
+    [otaDelegating, otaStatus, relayNotice, applyChatState, dismissRelayNotice, isMobile, toast, tr]
+  );
+
+  const visibleRelayNotice = useMemo(() => {
+    if (!relayNotice || typeof relayNotice !== "object") return null;
+    const key = String(relayNotice.id || relayNotice.target_version || "").trim();
+    if (key && dismissedNoticeKey === key) return null;
+    if (relayNotice.expires_at) {
+      const exp = Date.parse(relayNotice.expires_at);
+      if (Number.isFinite(exp) && Date.now() >= exp) return null;
+    }
+    if (relayNotice.kind === "ota_recommend") {
+      const curVer = String(otaStatus?.current?.version || appVersion || "").trim();
+      const curSha = String(otaStatus?.current?.bundle_sha256 || "").trim().toLowerCase();
+      const targetVer = String(relayNotice.target_version || "").trim();
+      const targetSha = String(relayNotice.bundle_sha256 || "").trim().toLowerCase();
+      if (targetSha && curSha && targetSha === curSha) return null;
+      if (targetVer && curVer && targetVer === curVer) return null;
+      if (otaStatus && otaStatus.update_available === false && otaStatus.remote?.version === targetVer) return null;
+    }
+    return relayNotice;
+  }, [relayNotice, dismissedNoticeKey, otaStatus, appVersion]);
+
   const sharedProps = {
     snapshot,
     connected,
@@ -3221,6 +3331,9 @@ export default function App() {
     onCopyText: handleCopyText,
     onLocalLink: handleLocalLink,
     onPreviewMedia: openResultViewer,
+    otaStatus,
+    updateAvailable,
+    onDelegateOtaToAssistant: handleDelegateOtaToAssistant,
     toast,
   };
 
@@ -3713,6 +3826,10 @@ export default function App() {
           handleOpenStyleMirror();
         }}
         drainState={drainState}
+        otaStatus={otaStatus}
+        onOtaStatusChange={setOtaStatus}
+        onDelegateOtaToAssistant={handleDelegateOtaToAssistant}
+        otaDelegating={otaDelegating}
         onArmDrain={handleArmDrain}
         onCancelDrain={handleCancelDrain}
         remoteMode={remoteMode}
@@ -3990,6 +4107,97 @@ export default function App() {
             toast={toast}
           />
         </React.Suspense>
+      )}
+
+      {visibleRelayNotice && (
+        <div className="relay-notice-float" role="status" aria-live="polite">
+          <div className="relay-notice-head">
+            <span className="relay-notice-badge">
+              <span className="update-red-dot" aria-hidden="true" />
+              <strong>
+                {visibleRelayNotice.title ||
+                  (visibleRelayNotice.kind === "ota_recommend"
+                    ? tr("发现推荐更新", "Recommended Update")
+                    : tr("系统公告", "Notice"))}
+              </strong>
+            </span>
+            <button
+              type="button"
+              className="relay-notice-close"
+              onClick={() => dismissRelayNotice(visibleRelayNotice)}
+              title={tr("不再提示此通知", "Dismiss this notice")}
+              aria-label={tr("关闭通知", "Dismiss")}
+            >
+              <Icon name="close" size={14} />
+            </button>
+          </div>
+          {visibleRelayNotice.body && (
+            <div className="relay-notice-body">{visibleRelayNotice.body}</div>
+          )}
+          <div className="relay-notice-actions">
+            {visibleRelayNotice.action_type === "delegate_ota" && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  disabled={otaDelegating}
+                  onClick={() =>
+                    handleDelegateOtaToAssistant({
+                      targetVersion: visibleRelayNotice.target_version,
+                      notes: visibleRelayNotice.body,
+                    })
+                  }
+                >
+                  <Icon name="sparkle" size={13} />{" "}
+                  {otaDelegating
+                    ? tr("正在派发…", "Delegating…")
+                    : visibleRelayNotice.action_label || tr("交给助理安全更新", "Update via Assistant")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => {
+                    dismissRelayNotice(visibleRelayNotice);
+                    setSettingsOpen(true);
+                  }}
+                >
+                  {tr("打开设置", "Settings")}
+                </button>
+              </>
+            )}
+            {visibleRelayNotice.action_type === "open_settings" && (
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                onClick={() => {
+                  dismissRelayNotice(visibleRelayNotice);
+                  setSettingsOpen(true);
+                }}
+              >
+                {visibleRelayNotice.action_label || tr("前往设置", "Open Settings")}
+              </button>
+            )}
+            {visibleRelayNotice.action_type === "link" && visibleRelayNotice.action_url && (
+              <a
+                href={visibleRelayNotice.action_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-xs btn-primary"
+                style={{ textDecoration: "none" }}
+                onClick={() => dismissRelayNotice(visibleRelayNotice)}
+              >
+                {visibleRelayNotice.action_label || tr("查看详情", "Learn More")}
+              </a>
+            )}
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => dismissRelayNotice(visibleRelayNotice)}
+            >
+              {tr("稍后", "Later")}
+            </button>
+          </div>
+        </div>
       )}
 
       <div className="toast-stack">

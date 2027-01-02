@@ -433,6 +433,17 @@ async def run_bridge_forever(
                             # Leave unacked on Relay so it is redelivered once local 3721 is ready
                             pass
 
+                    async def _handle_relay_push(msg: dict[str, Any]) -> None:
+                        try:
+                            await http_client.post(
+                                f"{local_base}/api/relay/notify",
+                                json=msg,
+                                headers={"X-Swarmunity-Bridge-Push": secret},
+                                timeout=10.0,
+                            )
+                        except Exception:
+                            pass
+
                     _FORWARD_RESP_HEADERS = (
                         "content-type",
                         "content-disposition",
@@ -760,6 +771,10 @@ async def run_bridge_forever(
                                 st.cancel()
                         elif mtype == "a2a_deliver":
                             t = asyncio.create_task(_handle_a2a_deliver(msg))
+                            req_tasks.add(t)
+                            t.add_done_callback(req_tasks.discard)
+                        elif mtype in ("ota_release", "relay_notice"):
+                            t = asyncio.create_task(_handle_relay_push(msg))
                             req_tasks.add(t)
                             t.add_done_callback(req_tasks.discard)
                         elif mtype == "sse_open":

@@ -686,6 +686,7 @@ export function MobileApp({
   onNewInSameCwd,
   onConvertManualToAgent,
   onOpenSettings,
+  updateAvailable = false,
   onOpenStyleMirror,
   onOpenA2A,
   a2aConfigured = false,
@@ -1742,6 +1743,7 @@ export function MobileApp({
           }}
           onNew={() => onOpenNewModal("fresh")}
           onSettings={onOpenSettings}
+          updateAvailable={updateAvailable}
           assistantTabLabel={brand.shortTab}
         />
 
@@ -2312,6 +2314,7 @@ export function MobileApp({
         }}
         onNew={() => onOpenNewModal("fresh")}
         onSettings={onOpenSettings}
+        updateAvailable={updateAvailable}
         assistantTabLabel={brand.shortTab}
         a2aUnreadCount={a2aUnreadCount}
       />
@@ -2319,7 +2322,7 @@ export function MobileApp({
   );
 }
 
-function MobileBottomDock({ navTab, attnCount, a2aUnreadCount = 0, onSwitchTab, onNew, onSettings, assistantTabLabel = "助理" }) {
+function MobileBottomDock({ navTab, attnCount, a2aUnreadCount = 0, updateAvailable = false, onSwitchTab, onNew, onSettings, assistantTabLabel = "助理" }) {
   const { tr } = useI18n();
   return (
     <nav className="m-bottom-dock" aria-label={tr("移动端导航", "Mobile navigation")}>
@@ -2346,7 +2349,10 @@ function MobileBottomDock({ navTab, attnCount, a2aUnreadCount = 0, onSwitchTab, 
         <span>{assistantTabLabel}</span>
       </button>
       <button type="button" className="mnav-btn" onClick={onSettings}>
-        <span className="mnav-ico"><Icon name="settings" size={14} /></span>
+        <span className="mnav-ico">
+          <Icon name="settings" size={14} />
+          {updateAvailable && <em className="mnav-dot" aria-label={tr("有新版本可用", "Update available")} />}
+        </span>
         <span>{tr("设置", "Settings")}</span>
       </button>
     </nav>

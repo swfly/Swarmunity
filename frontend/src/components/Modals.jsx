@@ -1323,6 +1323,10 @@ export function SettingsModal({
   onStopDaemon,
   onOpenStyleMirror,
   drainState,
+  otaStatus: externalOtaStatus = null,
+  onOtaStatusChange,
+  onDelegateOtaToAssistant,
+  otaDelegating = false,
   onArmDrain,
   onCancelDrain,
   remoteMode,
@@ -1332,7 +1336,7 @@ export function SettingsModal({
 }) {
   const { lang, langMode, setLangMode, tr } = useI18n();
   const [activeTab, setActiveTab] = useState(initialTab || "general");
-  const [otaInfo, setOtaInfo] = useState(null);
+  const [otaInfo, setOtaInfo] = useState(externalOtaStatus);
   const [otaBusy, setOtaBusy] = useState(false);
   const [otaMsg, setOtaMsg] = useState("");
   const [forceRelayPref, setForceRelayState] = useState(() => getForceRelayPref());
@@ -1414,7 +1418,10 @@ export function SettingsModal({
     }
     api("/api/update/status")
       .then((res) => {
-        if (alive) setOtaInfo(res);
+        if (alive) {
+          setOtaInfo(res);
+          onOtaStatusChange?.(res);
+        }
       })
       .catch(() => {});
     pluginsState?.refreshPlugins?.();
@@ -1698,6 +1705,7 @@ export function SettingsModal({
     try {
       const res = await api("/api/update/check", { method: "POST" });
       setOtaInfo(res);
+      onOtaStatusChange?.(res);
       if (res?.last_error) {
         setOtaMsg(tr(`检查失败：${res.last_error}`, `Check failed: ${res.last_error}`));
       } else if (res?.update_available) {
@@ -1915,7 +1923,11 @@ export function SettingsModal({
           >
             <Icon name="settings" size={13} />
             <span>{tr("常规", "General")}</span>
-            {(otaInfo?.update_available || drainArmed) && <span className="settings-tab-dot is-amber" />}
+            {(otaInfo?.update_available || externalOtaStatus?.update_available) ? (
+              <span className="settings-tab-dot is-red" />
+            ) : drainArmed ? (
+              <span className="settings-tab-dot is-amber" />
+            ) : null}
           </button>
           <button
             type="button"
@@ -2230,7 +2242,16 @@ export function SettingsModal({
             <div className="card-block subtle" style={{ marginTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ flex: 1, minWidth: 180 }}>
-                  <strong><Icon name="package" size={14} /> {tr("公网代码包热更新", " OTA Code Updates")}</strong>
+                  <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Icon name="package" size={14} />
+                    <span>{tr("公网代码包热更新", "OTA Code Updates")}</span>
+                    {otaInfo?.update_available && (
+                      <span className="menu-update-pill">
+                        <span className="update-red-dot" aria-hidden="true" />
+                        {tr("发现新版本", "New Version")}
+                      </span>
+                    )}
+                  </strong>
                   <div className="muted-sm" style={{ marginTop: 2 }}>
                     {tr("当前版本：", "Current: ")}
                     <code>{otaInfo?.current?.version || tr("本地开发版", "local dev")}</code>
@@ -2283,19 +2304,43 @@ export function SettingsModal({
                   <button
                     type="button"
                     className="btn btn-xs btn-ghost"
-                    disabled={otaBusy || !otaInfo?.configured}
+                    disabled={otaBusy || otaDelegating || !otaInfo?.configured}
                     onClick={handleCheckUpdate}
                   >
                     {otaBusy ? tr("处理中…", "Working…") : tr("检查更新", "Check Updates")}
                   </button>
-                  {otaInfo?.update_available && (
+                  {otaInfo?.update_available && onDelegateOtaToAssistant && (
                     <button
                       type="button"
                       className="btn btn-xs btn-primary"
-                      disabled={otaBusy}
-                      onClick={handleApplyUpdate}
+                      disabled={otaBusy || otaDelegating}
+                      onClick={() =>
+                        onDelegateOtaToAssistant({
+                          targetVersion: otaInfo?.remote?.version || "",
+                          notes: otaInfo?.remote?.notes || "",
+                        })
+                      }
+                      title={tr(
+                        "推荐：让常驻助理先检查本机是否有自定义代码改动，再安全合并或覆盖更新",
+                        "Recommended: let your assistant inspect local code edits before upgrading safely"
+                      )}
                     >
-                      <Icon name="download" size={13} /> {tr("立即更新", " Update Now")}
+                      <Icon name="sparkle" size={13} />{" "}
+                      {otaDelegating ? tr("正在派发…", "Delegating…") : tr("交给助理安全更新", "Update via Assistant")}
+                    </button>
+                  )}
+                  {otaInfo?.update_available && (
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${onDelegateOtaToAssistant ? "btn-ghost" : "btn-primary"}`}
+                      disabled={otaBusy || otaDelegating}
+                      onClick={handleApplyUpdate}
+                      title={tr(
+                        "直接下载并覆盖本机代码（仅建议未手改过本机代码的纯净节点使用）",
+                        "Direct overwrite update (recommended only for unmodified clean installs)"
+                      )}
+                    >
+                      <Icon name="download" size={13} /> {tr("直接覆盖更新", "Direct Overwrite")}
                     </button>
                   )}
                 </div>

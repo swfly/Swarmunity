@@ -213,6 +213,9 @@ def _publish_to_portal(
     portal_url: str,
     portal_token: str,
     sync_relays: bool = True,
+    notify: bool = False,
+    notify_title: str = "",
+    notify_ttl_hours: float = 168.0,
     timeout: float = 120.0,
 ) -> dict:
     """Publish OTA bundle to Control Portal SSOT (`POST /api/admin/ota/publish`)."""
@@ -224,11 +227,17 @@ def _publish_to_portal(
         raise RuntimeError("使用门户发布模式必须提供 portal_token（publish.local.json / SWARMUNITY_OTA_TOKEN / --portal-token）")
 
     endpoint = f"{base}/api/admin/ota/publish"
+    form_fields = {
+        "manifest": json.dumps(manifest, ensure_ascii=False),
+        "sync_relays": "1" if sync_relays else "0",
+    }
+    if notify:
+        form_fields["notify"] = "1"
+        if notify_title:
+            form_fields["notify_title"] = notify_title
+        form_fields["notify_ttl_hours"] = str(notify_ttl_hours)
     ctype, body = _encode_multipart_form(
-        fields={
-            "manifest": json.dumps(manifest, ensure_ascii=False),
-            "sync_relays": "1" if sync_relays else "0",
-        },
+        fields=form_fields,
         files={
             "file": ("latest.tar.gz", tar_bytes, "application/gzip"),
         },
@@ -337,6 +346,7 @@ def _sync_relay_files_only(
         cmd_lines.append(f"if id zhongling >/dev/null 2>&1; then sudo chown zhongling:zhongling /opt/zhongling/{rel}; fi")
         cmd_lines.append(f"rm -f /tmp/{fname}")
     cmd_lines.append("if id zhongling >/dev/null 2>&1; then sudo chown -R zhongling:zhongling /opt/zhongling/web/pwa; fi")
+    cmd_lines.append("if [ -d /var/www/smucloud-pwa ]; then sudo cp -a /opt/zhongling/web/pwa/. /var/www/smucloud-pwa/; fi")
     cmd_lines.append(f"if id zhongling >/dev/null 2>&1; then sudo chown -R zhongling:zhongling {releases_dir}; fi")
     cmd_lines.append("python3 -m py_compile /opt/zhongling/zhongling/relay.py /opt/zhongling/zhongling/pwa_assets.py /opt/zhongling/zhongling/a2a_proto.py /opt/zhongling/zhongling/transfer_guard.py /opt/zhongling/zhongling/chatgroup.py")
     cmd_lines.append("sudo systemctl restart zhongling-relay")
@@ -471,6 +481,80 @@ ls -lh {releases_dir}/
         print(r3.stdout.strip())
 
 
+def _push_relay_notice_via_ssh(
+    notice: dict | None,
+    *,
+    host: str,
+    user: str,
+    port: int,
+    ssh_key: str,
+    known_hosts: str,
+    name: str = "",
+    proxy_jump: str = "",
+    proxy_key: str = "",
+    strict_host_key: str = "accept-new",
+) -> None:
+    """Push (or clear when notice is None) the 1-slot active notice on a relay via localhost /internal/mgmt/notice."""
+    if not host or not user:
+        return
+    label = f"{name} ({host})" if name else host
+    ssh_opts = _build_ssh_opts(
+        ssh_key=ssh_key,
+        known_hosts=known_hosts,
+        proxy_jump=proxy_jump,
+        proxy_key=proxy_key,
+        strict_host_key=strict_host_key,
+    )
+    payload_json = json.dumps(notice, ensure_ascii=False) if notice is not None else ""
+    method = "DELETE" if notice is None else "POST"
+    remote_py = f"""
+import json, os, re, urllib.request, urllib.error
+
+cfg_path = "/opt/zhongling/relay_server.json"
+cfg = json.load(open(cfg_path, encoding="utf-8")) if os.path.isfile(cfg_path) else {{}}
+tok = str(cfg.get("mgmt_token") or "").strip()
+port = int(cfg.get("port") or 8721)
+if not tok:
+    for svc in ("/etc/systemd/system/zhongling-relay.service", "/etc/default/zhongling-relay"):
+        if os.path.isfile(svc):
+            txt = open(svc, encoding="utf-8", errors="ignore").read()
+            m = re.search(r"ZHONGLING_RELAY_MGMT_TOKEN=([^\\s\"']+)", txt)
+            if m:
+                tok = m.group(1).strip()
+                break
+if not tok:
+    raise SystemExit("NO_MGMT_TOKEN")
+
+url = f"http://127.0.0.1:{{port}}/internal/mgmt/notice"
+data = {payload_json.encode('utf-8')!r} if {method!r} == "POST" else None
+headers = {{"Authorization": f"Bearer {{tok}}"}}
+if data is not None:
+    headers["Content-Type"] = "application/json"
+req = urllib.request.Request(url, data=data, method={method!r}, headers=headers)
+with urllib.request.urlopen(req, timeout=8) as r:
+    print(r.read().decode("utf-8", errors="replace"))
+"""
+    r = subprocess.run(
+        ["ssh", *ssh_opts, "-p", str(port), f"{user}@{host}", "tr -d '\\r' | python3 -"],
+        input=remote_py,
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "").strip()
+        print(f"  ⚠️ [{label}] 推送通知失败：{err[:220]}")
+        return
+    try:
+        res = json.loads((r.stdout or "").strip() or "{}")
+        pushed = int(res.get("notified_nodes") or 0)
+        online = int(res.get("online_nodes") or 0)
+        verb = "已清除公告" if notice is None else "已推送推荐通知"
+        print(f"  📣 [{label}] {verb}（已实时触达 {pushed}/{online} 个在线节点，新上线节点将自动补推）")
+    except Exception:
+        print(f"  📣 [{label}] {(r.stdout or '').strip()[:180]}")
+
+
 def _resolve_targets(cfg: dict, args: argparse.Namespace) -> list[dict]:
     """Resolve one or more relay upload targets from CLI flags or publish.local.json `targets`."""
     if args.host:
@@ -548,6 +632,13 @@ def main() -> None:
     )
     parser.add_argument("--build", action="store_true", help="发布前先执行 npm run build")
     parser.add_argument("--sync-relay", action="store_true", help="顺带通过 SSH 同步中继服务文件并重启中继")
+    parser.add_argument("--notify", action="store_true", help="显式向旧版本节点推送本版推荐更新浮卡（默认静默仅亮设置红点）")
+    parser.add_argument("--notify-title", default="", help="搭配 --notify 使用的自定义通知标题")
+    parser.add_argument("--notify-ttl-hours", type=float, default=168.0, help="推荐通知/公告有效期（小时，默认 168=7天）")
+    parser.add_argument("--announce", default="", help="仅向中继发送一条全网公告正文（不发布 OTA 代码包）")
+    parser.add_argument("--announce-title", default="", help="搭配 --announce 使用的公告标题")
+    parser.add_argument("--announce-url", default="", help="搭配 --announce 使用的可选 https:// 跳转链接")
+    parser.add_argument("--clear-notice", action="store_true", help="立即清除中继上当前生效的 1 条推荐通知/公告（不发布 OTA）")
     parser.add_argument("--portal-url", default=os.environ.get("SWARMUNITY_PORTAL_URL") or str(cfg.get("portal_url") or ""), help="门户统一发布地址（如 https://portal.example.com）")
     parser.add_argument("--portal-token", default=os.environ.get("SWARMUNITY_OTA_TOKEN") or str(cfg.get("portal_token") or ""), help="门户 OTA 发布令牌（支持 SWARMUNITY_OTA_TOKEN 环境变量）")
     parser.add_argument("--direct-ssh", action="store_true", help="跳过门户，强制使用 SSH 直传到中继")
@@ -563,8 +654,39 @@ def main() -> None:
     parser.add_argument("--releases-dir", default=os.environ.get("SWARMUNITY_RELEASES_DIR") or cfg.get("releases_dir", "/opt/zhongling/releases"))
     args = parser.parse_args()
 
+    # Standalone notice broadcast / clear mode (no OTA bundle build/publish)
+    if args.clear_notice or args.announce.strip():
+        targets = _resolve_targets(cfg, args)
+        notice_obj = None
+        if not args.clear_notice:
+            ann_body = args.announce.strip()
+            ann_title = args.announce_title.strip() or "Swarmunity 通知"
+            ann_url = args.announce_url.strip()
+            notice_obj = {
+                "kind": "announcement",
+                "title": ann_title,
+                "body": ann_body,
+                "action_type": "link" if ann_url else "none",
+                "action_url": ann_url,
+                "ttl_hours": args.notify_ttl_hours,
+            }
+        for t in targets:
+            _push_relay_notice_via_ssh(
+                notice_obj,
+                host=t["host"],
+                user=t["user"],
+                port=t["port"],
+                ssh_key=t["ssh_key"],
+                known_hosts=t["known_hosts"],
+                name=t["name"],
+                proxy_jump=t["proxy_jump"],
+                proxy_key=t["proxy_key"],
+                strict_host_key=t["strict_host_key"],
+            )
+        return
+
     use_portal = bool(args.portal_url.strip()) and not args.direct_ssh and not args.host
-    targets = _resolve_targets(cfg, args) if (not use_portal or args.sync_relay) else []
+    targets = _resolve_targets(cfg, args) if (not use_portal or args.sync_relay or args.notify) else []
 
     if args.build:
         _build_frontend()
@@ -591,14 +713,40 @@ def main() -> None:
                     proxy_key=t["proxy_key"],
                     strict_host_key=t["strict_host_key"],
                 )
-        _publish_to_portal(
+        portal_res = _publish_to_portal(
             tar_bytes,
             manifest,
             portal_url=args.portal_url.strip(),
             portal_token=args.portal_token.strip(),
             sync_relays=not args.no_sync_relays,
+            notify=bool(args.notify),
+            notify_title=args.notify_title.strip(),
+            notify_ttl_hours=args.notify_ttl_hours,
         )
         dest_desc = f"portal:{args.portal_url.strip().rstrip('/')}"
+        if args.notify and not portal_res.get("notice_notified_nodes") and not portal_res.get("notice"):
+            rec_notice = {
+                "kind": "ota_recommend",
+                "title": args.notify_title.strip() or f"推荐更新至 {manifest['version']}",
+                "body": manifest["notes"] or "包含重要改进与问题修复，建议交由助理安全升级。",
+                "target_version": manifest["version"],
+                "bundle_sha256": manifest["sha256"],
+                "action_type": "delegate_ota",
+                "ttl_hours": args.notify_ttl_hours,
+            }
+            for t in targets:
+                _push_relay_notice_via_ssh(
+                    rec_notice,
+                    host=t["host"],
+                    user=t["user"],
+                    port=t["port"],
+                    ssh_key=t["ssh_key"],
+                    known_hosts=t["known_hosts"],
+                    name=t["name"],
+                    proxy_jump=t["proxy_jump"],
+                    proxy_key=t["proxy_key"],
+                    strict_host_key=t["strict_host_key"],
+                )
     else:
         for t in targets:
             _upload_to_vps(
@@ -616,6 +764,28 @@ def main() -> None:
                 proxy_key=t["proxy_key"],
                 strict_host_key=t["strict_host_key"],
             )
+            if args.notify:
+                rec_notice = {
+                    "kind": "ota_recommend",
+                    "title": args.notify_title.strip() or f"推荐更新至 {manifest['version']}",
+                    "body": manifest["notes"] or "包含重要改进与问题修复，建议交由助理安全升级。",
+                    "target_version": manifest["version"],
+                    "bundle_sha256": manifest["sha256"],
+                    "action_type": "delegate_ota",
+                    "ttl_hours": args.notify_ttl_hours,
+                }
+                _push_relay_notice_via_ssh(
+                    rec_notice,
+                    host=t["host"],
+                    user=t["user"],
+                    port=t["port"],
+                    ssh_key=t["ssh_key"],
+                    known_hosts=t["known_hosts"],
+                    name=t["name"],
+                    proxy_jump=t["proxy_jump"],
+                    proxy_key=t["proxy_key"],
+                    strict_host_key=t["strict_host_key"],
+                )
         dest_desc = ", ".join(t["name"] for t in targets)
 
     # Record local release_info.json so this node knows it matches the published build

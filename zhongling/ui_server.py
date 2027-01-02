@@ -5848,7 +5848,149 @@ async def api_a2a_get_attachment(msg_id: str, att_id: str, download: int = 0):
     )
 
 
-# --- OTA Self-Update Endpoints (active only when updater module is installed) ---
+# --- Relay Push Notices (1-slot active notice, zero history) & OTA Self-Update ---
+
+_relay_notice_lock = threading.Lock()
+_relay_notice_current: dict[str, Any] | None = None
+_relay_ota_check_lock = threading.Lock()
+_relay_ota_check_running = False
+
+
+def _parse_notice_iso_ts(raw: str) -> float:
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _sanitize_inbound_notice(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("kind") or "announcement").strip().lower()
+    if kind not in ("ota_recommend", "announcement"):
+        kind = "announcement"
+    title = str(raw.get("title") or "").strip()[:120]
+    body = str(raw.get("body") or "").strip()[:800]
+    if not title and not body:
+        return None
+    expires_at = str(raw.get("expires_at") or "").strip()
+    exp_ts = _parse_notice_iso_ts(expires_at)
+    if exp_ts > 0 and time.time() >= exp_ts:
+        return None
+    action_type = str(raw.get("action_type") or ("delegate_ota" if kind == "ota_recommend" else "none")).strip().lower()
+    if action_type not in ("delegate_ota", "open_settings", "link", "none"):
+        action_type = "none"
+    action_url = str(raw.get("action_url") or "").strip()[:500]
+    if action_url:
+        try:
+            pu = urlparse(action_url)
+            if pu.scheme.lower() != "https" or not pu.netloc:
+                action_url = ""
+        except Exception:
+            action_url = ""
+    if action_type == "link" and not action_url:
+        action_type = "none"
+    return {
+        "id": str(raw.get("id") or "").strip()[:48],
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "target_version": str(raw.get("target_version") or "").strip()[:64],
+        "bundle_sha256": str(raw.get("bundle_sha256") or "").strip().lower()[:64],
+        "action_type": action_type,
+        "action_label": str(raw.get("action_label") or "").strip()[:40],
+        "action_url": action_url,
+        "created_at": str(raw.get("created_at") or "").strip()[:40],
+        "expires_at": expires_at[:40],
+    }
+
+
+def _get_active_relay_notice() -> dict[str, Any] | None:
+    global _relay_notice_current
+    with _relay_notice_lock:
+        cur = _relay_notice_current
+        if cur is None:
+            return None
+        exp_ts = _parse_notice_iso_ts(str(cur.get("expires_at") or ""))
+        if exp_ts > 0 and time.time() >= exp_ts:
+            _relay_notice_current = None
+            return None
+        return dict(cur)
+
+
+def _set_active_relay_notice(raw: Any) -> dict[str, Any] | None:
+    global _relay_notice_current
+    clean = _sanitize_inbound_notice(raw)
+    with _relay_notice_lock:
+        _relay_notice_current = clean
+        return dict(clean) if clean is not None else None
+
+
+def _trigger_bg_ota_check_and_broadcast() -> None:
+    """Run signature-verified OTA check in background and broadcast `ota_update` SSE event."""
+    global _relay_ota_check_running
+    updater = node_updater
+    if updater is None:
+        return
+    with _relay_ota_check_lock:
+        if _relay_ota_check_running:
+            return
+        _relay_ota_check_running = True
+
+    def _run() -> None:
+        global _relay_ota_check_running
+        try:
+            st = updater.check_update()
+            _broadcast_sse_event("ota_update", st)
+        except Exception:
+            pass
+        finally:
+            with _relay_ota_check_lock:
+                _relay_ota_check_running = False
+
+    threading.Thread(target=_run, name="zl-ota-push-check", daemon=True).start()
+
+
+@app.post("/api/relay/notify")
+async def api_relay_notify(request: Request):
+    """Receive authenticated bridge-forwarded push notifications (`ota_release` / `relay_notice`)."""
+    import hmac
+
+    cfg = load_bridge_config()
+    expected_secret = str(cfg.get("secret") or "")
+    provided_secret = str(request.headers.get("x-swarmunity-bridge-push") or "")
+    if not expected_secret or not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        raise HTTPException(status_code=403, detail="仅允许本机桥接推送中继通知")
+    try:
+        msg = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"JSON 解析失败：{exc}") from exc
+    if not isinstance(msg, dict):
+        raise HTTPException(status_code=400, detail="通知载荷必须是 JSON 对象")
+
+    mtype = str(msg.get("type") or "").strip().lower()
+    if mtype == "ota_release":
+        _trigger_bg_ota_check_and_broadcast()
+        return {"ok": True, "type": mtype, "checking": node_updater is not None}
+
+    if mtype == "relay_notice":
+        saved = _set_active_relay_notice(msg.get("notice"))
+        _broadcast_sse_event("relay_notice", {"notice": saved})
+        if saved and saved.get("kind") == "ota_recommend":
+            _trigger_bg_ota_check_and_broadcast()
+        return {"ok": True, "type": mtype, "notice": saved}
+
+    return {"ok": True, "ignored": True, "type": mtype}
+
+
+@app.get("/api/relay/notice")
+async def api_get_relay_notice():
+    return {"ok": True, "notice": _get_active_relay_notice()}
 
 
 @app.get("/api/update/status")
@@ -5862,7 +6004,9 @@ async def api_update_status():
 async def api_update_check():
     if node_updater is None:
         raise HTTPException(status_code=404, detail="Not Found")
-    return await asyncio.to_thread(node_updater.check_update)
+    st = await asyncio.to_thread(node_updater.check_update)
+    _broadcast_sse_event("ota_update", st)
+    return st
 
 
 @app.post("/api/update/apply")
@@ -5871,6 +6015,76 @@ async def api_update_apply(body: UpdateApplyReq | None = None):
         raise HTTPException(status_code=404, detail="Not Found")
     force = bool(body.force) if body else False
     return await asyncio.to_thread(node_updater.apply_update, force)
+
+
+@app.post("/api/update/delegate-assistant")
+async def api_update_delegate_assistant(body: dict[str, Any] | None = None):
+    """Delegate OTA update inspection & safe upgrade to the resident assistant instead of blind overwrite."""
+    if assistant_mgr is None:
+        raise HTTPException(status_code=503, detail="常驻助理未就绪")
+
+    st: dict[str, Any] = {}
+    if node_updater is not None:
+        st = await asyncio.to_thread(node_updater.get_status)
+        if st.get("configured") and not (st.get("remote") or {}).get("version"):
+            try:
+                st = await asyncio.to_thread(node_updater.check_update)
+            except Exception:
+                pass
+
+    req_body = body if isinstance(body, dict) else {}
+    cur_info = st.get("current") or {}
+    rem_info = st.get("remote") or {}
+    cur_ver = str(cur_info.get("version") or "本地开发版")
+    target_ver = str(rem_info.get("version") or req_body.get("target_version") or "最新版本").strip()
+    notes = str(rem_info.get("notes") or req_body.get("notes") or "").strip()
+    sha_short = str(rem_info.get("sha256") or "")[:12]
+
+    display_text = f"帮我检查并安全更新 Swarmunity（{cur_ver} → {target_ver}）"
+    lines = [
+        f"请帮我检查并安全更新本机 Swarmunity 代码（安装目录：`{BASE_DIR}`）。",
+        f"- 当前版本：`{cur_ver}`",
+        f"- 目标公网版本：`{target_ver}`" + (f"（sha256: `{sha_short}`）" if sha_short else ""),
+    ]
+    if notes:
+        lines.append(f"- 本次更新说明：{notes}")
+    lines.extend(
+        [
+            "",
+            "请严格按以下安全步骤处理，不要直接粗暴覆盖：",
+            "1. 先检查本机安装目录是否存在本地代码修改（若是 Git 仓库请先看 `git status` / `git diff`；若是节点分发包请确认是否有本地手改文件或自定义补丁）。",
+            "2. 如果本机代码完全干净无自定义改动，可直接通过本机热更新接口 `POST http://127.0.0.1:3721/api/update/apply`（带签名校验）完成安全更新。",
+            "3. 如果检测到本机有自定义修改，请先告诉我哪些文件被改过，并给出保留本地改动的合并/升级方案（例如先备份/stash/合并），确认无损后再更新。",
+            "4. 严禁擅自杀掉或重启 `3722` Daemon；如本次更新涉及 `daemon.py`/`swarm.py`/`codex_backend.py`/`store.py`，更新完成后提醒我择机预约重启 `3722` 即可。",
+            "5. 完成后简明汇报本次升级结果与关键改动。",
+        ]
+    )
+    prompt_text = "\n".join(lines)
+
+    model = await _resolve_agentic_model(None)
+    try:
+        chat_snap = await asyncio.to_thread(
+            assistant_mgr.send_message,
+            prompt_text,
+            attachments=[],
+            model=model,
+            voice_mode=False,
+            interrupt_if_running=False,
+            display_content=display_text,
+            handoff_meta=None,
+            quiet_trigger=False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"派发给常驻助理失败：{exc}") from exc
+
+    return {
+        "ok": True,
+        "current_version": cur_ver,
+        "target_version": target_ver,
+        "chat": chat_snap,
+    }
 
 
 # --- Safe Loopback HTTP Proxy (expose local session dev/review servers via tunnel) ---

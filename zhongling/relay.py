@@ -33,6 +33,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from pathlib import Path
@@ -2334,6 +2335,155 @@ def _read_release_status(releases_dir: Path | None = None) -> dict[str, Any]:
         return empty
 
 
+_NOTICE_VALID_KINDS = ("ota_recommend", "announcement")
+_NOTICE_VALID_ACTIONS = ("delegate_ota", "open_settings", "link", "none")
+
+
+def _parse_iso_ts(raw: str) -> float:
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _sanitize_relay_notice_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("通知内容必须是 JSON 对象")
+    kind = str(raw.get("kind") or "announcement").strip().lower()
+    if kind not in _NOTICE_VALID_KINDS:
+        raise ValueError(f"无效通知类型 kind={kind!r}")
+    title = str(raw.get("title") or "").strip()[:120]
+    body = str(raw.get("body") or "").strip()[:800]
+    if not title and not body:
+        raise ValueError("通知标题和正文不能同时为空")
+    target_version = str(raw.get("target_version") or "").strip()[:64]
+    bundle_sha256 = str(raw.get("bundle_sha256") or "").strip().lower()
+    if bundle_sha256 and not _SHA256_HEX_RE.match(bundle_sha256):
+        bundle_sha256 = ""
+    default_action = "delegate_ota" if kind == "ota_recommend" else "none"
+    action_type = str(raw.get("action_type") or default_action).strip().lower()
+    if action_type not in _NOTICE_VALID_ACTIONS:
+        action_type = default_action
+    action_label = str(raw.get("action_label") or "").strip()[:40]
+    action_url = str(raw.get("action_url") or "").strip()[:500]
+    if action_url:
+        try:
+            pu = urlparse(action_url)
+            if pu.scheme.lower() != "https" or not pu.netloc:
+                raise ValueError("action_url 仅允许 https:// 安全链接")
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"无效的 action_url：{exc}") from exc
+    if action_type == "link" and not action_url:
+        action_type = "none"
+
+    try:
+        ttl_hours = float(raw.get("ttl_hours") if raw.get("ttl_hours") is not None else 168.0)
+    except (TypeError, ValueError):
+        ttl_hours = 168.0
+    ttl_hours = max(1.0, min(720.0, ttl_hours))
+
+    now_dt = datetime.now(timezone.utc)
+    created_at = str(raw.get("created_at") or "").strip() or now_dt.isoformat().replace("+00:00", "Z")
+    expires_at = str(raw.get("expires_at") or "").strip()
+    if not expires_at or _parse_iso_ts(expires_at) <= 0:
+        exp_dt = datetime.fromtimestamp(now_dt.timestamp() + ttl_hours * 3600.0, tz=timezone.utc)
+        expires_at = exp_dt.isoformat().replace("+00:00", "Z")
+
+    nid = str(raw.get("id") or "").strip()[:48]
+    if not nid:
+        nid = f"notice_{secrets.token_hex(6)}"
+
+    return {
+        "id": nid,
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "target_version": target_version,
+        "bundle_sha256": bundle_sha256,
+        "action_type": action_type,
+        "action_label": action_label,
+        "action_url": action_url,
+        "created_at": created_at,
+        "expires_at": expires_at,
+    }
+
+
+def _read_relay_notice(releases_dir: Path | None = None) -> dict[str, Any] | None:
+    """Read the single active relay notice slot (returns None when absent or expired)."""
+    rdir = releases_dir or RELEASES_DIR
+    notice_file = rdir / "relay_notice.json"
+    if not notice_file.is_file():
+        return None
+    try:
+        data = json.loads(notice_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        exp_ts = _parse_iso_ts(str(data.get("expires_at") or ""))
+        if exp_ts > 0 and time.time() >= exp_ts:
+            return None
+        return _sanitize_relay_notice_payload(data)
+    except Exception:
+        return None
+
+
+def _write_relay_notice(notice: dict[str, Any] | None, releases_dir: Path | None = None) -> dict[str, Any] | None:
+    """Atomically overwrite (or clear) the single active relay notice slot."""
+    rdir = releases_dir or RELEASES_DIR
+    notice_file = rdir / "relay_notice.json"
+    if notice is None:
+        try:
+            notice_file.unlink()
+        except FileNotFoundError:
+            pass
+        return None
+    clean = _sanitize_relay_notice_payload(notice)
+    rdir.mkdir(parents=True, exist_ok=True)
+    tmp = rdir / f"relay_notice.json.tmp.{secrets.token_hex(6)}"
+    try:
+        tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
+        os.replace(tmp, notice_file)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return clean
+
+
+async def _broadcast_tunnel_event(payload: dict[str, Any]) -> int:
+    """Best-effort fan-out of a small JSON control event to all currently connected node tunnels."""
+    tunnels = list(relay_state.tunnels.values())
+    if not tunnels:
+        return 0
+    delivered = 0
+
+    async def _send_one(t: NodeTunnel) -> bool:
+        try:
+            await asyncio.wait_for(t.send_json(payload), timeout=3.0)
+            return True
+        except Exception:
+            return False
+
+    results = await asyncio.gather(*(_send_one(t) for t in tunnels), return_exceptions=True)
+    for ok in results:
+        if ok is True:
+            delivered += 1
+    return delivered
+
+
 def _parse_multipart_form_bytes(content_type: str, raw_body: bytes) -> dict[str, bytes]:
     """Parse `multipart/form-data` with byte-exact payload slicing (zero `python-multipart` dependency)."""
     ctype = str(content_type or "").strip()
@@ -4381,6 +4531,17 @@ async def tunnel_websocket(ws: WebSocket):
             except Exception:
                 break
 
+        # Push latest silent OTA release summary + active 1-slot relay notice to newly connected node
+        try:
+            cur_rel = _read_release_status()
+            if cur_rel.get("available"):
+                await tunnel.send_json({"type": "ota_release", "release": cur_rel})
+            cur_notice = _read_relay_notice()
+            if cur_notice is not None:
+                await tunnel.send_json({"type": "relay_notice", "notice": cur_notice})
+        except Exception:
+            pass
+
         async def _heartbeat() -> None:
             while True:
                 await asyncio.sleep(20.0)
@@ -5117,7 +5278,91 @@ async def internal_mgmt_put_release(request: Request):
             detail=f"写入发布目录失败（请检查 RELEASES_DIR={RELEASES_DIR} 目录属主与写权限）：{exc}",
         ) from exc
 
-    return {"ok": True, "release": _read_release_status()}
+    rel_status = _read_release_status()
+    ota_pushed = 0
+    if rel_status.get("available"):
+        ota_pushed = await _broadcast_tunnel_event({"type": "ota_release", "release": rel_status})
+
+    notify_raw = (fields.get("notify") or b"").decode("utf-8", errors="ignore").strip().lower()
+    want_notify = notify_raw in ("1", "true", "yes", "on")
+    active_notice: dict[str, Any] | None = None
+    notice_pushed = 0
+    if want_notify:
+        notify_title = (fields.get("notify_title") or b"").decode("utf-8", errors="ignore").strip()
+        ttl_raw = (fields.get("notify_ttl_hours") or b"").decode("utf-8", errors="ignore").strip()
+        try:
+            ttl_hours = float(ttl_raw) if ttl_raw else 168.0
+        except ValueError:
+            ttl_hours = 168.0
+        active_notice = _write_relay_notice(
+            {
+                "kind": "ota_recommend",
+                "title": notify_title or f"推荐更新至 {version}",
+                "body": str(manifest_out.get("notes") or "包含重要改进与问题修复，建议交由助理安全升级。"),
+                "target_version": version,
+                "bundle_sha256": actual_sha,
+                "action_type": "delegate_ota",
+                "ttl_hours": ttl_hours,
+            }
+        )
+        notice_pushed = await _broadcast_tunnel_event({"type": "relay_notice", "notice": active_notice})
+
+    return {
+        "ok": True,
+        "release": rel_status,
+        "ota_notified_nodes": ota_pushed,
+        "notice": active_notice,
+        "notice_notified_nodes": notice_pushed,
+    }
+
+
+@app.get("/internal/mgmt/notice")
+async def internal_mgmt_get_notice(request: Request):
+    _require_mgmt_auth(request)
+    return {
+        "ok": True,
+        "notice": _read_relay_notice(),
+        "online_nodes": len(relay_state.tunnels),
+    }
+
+
+@app.post("/internal/mgmt/notice")
+async def internal_mgmt_set_notice(request: Request):
+    """Set or overwrite the single active relay notice slot and push immediately to online nodes."""
+    _require_mgmt_auth(request)
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"JSON 解析失败：{exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    try:
+        saved = _write_relay_notice(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"写入通知文件失败：{exc}") from exc
+    pushed = await _broadcast_tunnel_event({"type": "relay_notice", "notice": saved})
+    return {
+        "ok": True,
+        "notice": saved,
+        "notified_nodes": pushed,
+        "online_nodes": len(relay_state.tunnels),
+    }
+
+
+@app.delete("/internal/mgmt/notice")
+async def internal_mgmt_clear_notice(request: Request):
+    """Clear the active relay notice slot and immediately notify online nodes to dismiss it."""
+    _require_mgmt_auth(request)
+    _write_relay_notice(None)
+    pushed = await _broadcast_tunnel_event({"type": "relay_notice", "notice": None})
+    return {
+        "ok": True,
+        "notice": None,
+        "notified_nodes": pushed,
+        "online_nodes": len(relay_state.tunnels),
+    }
 
 
 @app.put("/internal/mgmt/nodes/{node_id}")

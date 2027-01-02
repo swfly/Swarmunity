@@ -999,6 +999,7 @@ export function DesktopApp({
   onOpenManualModal,
   onConvertManualToAgent,
   onOpenSettings,
+  updateAvailable = false,
   onOpenStyleMirror,
   onOpenA2A,
   a2aConfigured = false,
@@ -1416,11 +1417,19 @@ export function DesktopApp({
             {appVersion && (
               <button
                 type="button"
-                className="brand-ver-pill"
+                className={`brand-ver-pill ${updateAvailable ? "has-update" : ""}`}
                 onClick={onOpenSettings}
-                title={`当前版本 ${appVersion}（点击打开设置 / 检查更新）`}
+                title={
+                  updateAvailable
+                    ? tr(
+                        `当前版本 ${appVersion} · 发现新版本（点击打开设置查看更新）`,
+                        `Current ${appVersion} · Update available (click to open Settings)`
+                      )
+                    : `当前版本 ${appVersion}（点击打开设置 / 检查更新）`
+                }
               >
                 {appVersion}
+                {updateAvailable && <span className="update-red-dot" aria-hidden="true" />}
               </button>
             )}
             <span className={`conn-dot ${connected ? "online" : ""}`} title={connected ? "SSE 实时连接正常" : "连接断开"} />
@@ -1496,10 +1505,16 @@ export function DesktopApp({
               type="button"
               className={`topbar-icon-btn ${moreMenuOpen ? "active" : ""}`}
               onClick={() => setMoreMenuOpen((v) => !v)}
-              title={tr("更多操作与设置", "More actions & settings")}
+              title={
+                updateAvailable
+                  ? tr("更多操作与设置（有新版本可用）", "More actions & settings (update available)")
+                  : tr("更多操作与设置", "More actions & settings")
+              }
               aria-label={tr("更多操作", "More actions")}
+              style={{ position: "relative" }}
             >
               ⋯
+              {updateAvailable && <span className="topbar-update-dot" aria-hidden="true" />}
             </button>
             {moreMenuOpen && (
               <div className="topbar-menu">
@@ -1613,7 +1628,15 @@ export function DesktopApp({
                     onOpenSettings();
                   }}
                 >
-                  <span><Icon name="settings" size={14} /> {tr("系统设置", "Settings")}</span>
+                  <span>
+                    <Icon name="settings" size={14} /> {tr("系统设置", "Settings")}
+                  </span>
+                  {updateAvailable && (
+                    <span className="menu-update-pill">
+                      <span className="update-red-dot" aria-hidden="true" />
+                      {tr("有更新", "Update")}
+                    </span>
+                  )}
                 </button>
                 {remoteMode && (
                   <button
