@@ -6,17 +6,17 @@
 
 **Local-First 多 Agent 蜂群指挥台 · 多人协作 Session 空间 · 可插拔助理与插件系统**
 
-### ✨ 推荐：直接交给你的 AI Agent 一键安装与配置（连克隆代码都不用动手）
+Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 **`Kiro CLI`** 四个无头 Agent 引擎统一进一套桌面端 + 手机端 Web 指挥台（内置 **简体中文 / English** 一键切换），把单兵 Agent 调度进化为真正的 **Swarm + Community**：支持零知识**端到端加密（Strict E2EE）**、多人协作 Session、跨引擎无损交接、助理间站内信与 OTA 安全的社区插件生态。
 
-无需自己敲命令或手动克隆代码——直接打开你的 Agent（**Codex / agy / Claude Code / OpenCode / Kiro**），**复制下面这段话发给它即可**：
+### ✨ 交给你的 AI Agent 自动安装
+
+打开你常用的 Agent（**Codex / agy / Claude Code / OpenCode / Kiro**），把下面这段发给它：
 
 ```text
-请帮我把 https://github.com/swfly/Swarmunity.git 克隆到本机合适目录，然后阅读里面的 AGENT_SETUP.md，按步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）、中继接入，并在装完后帮我配好桌面快捷方式或开机自启。
+请帮我克隆 https://github.com/swfly/Swarmunity.git，阅读其中的 AGENT_SETUP.md 并按步骤引导我完成安装与配置。
 ```
 
-Agent 会自动拉取代码、探测本机环境、安装 Python 依赖、按你的喜好定制助理与立绘（或导入 `.swarmpack.zip`）、配置公网中继并完成实测；装完后还会主动询问是否帮你生成**桌面一键启动快捷方式**或**开机自启**（覆盖 Windows / macOS / Linux），以后不用再碰命令行。
-
-Swarmunity 将本机 **`agy` (Antigravity)**、**`Codex`**、**`OpenCode`** 与 **`Kiro CLI`** 四个无头 Agent 引擎统一进一套桌面端 + 手机端 Web 指挥台（内置 **简体中文 / English** 一键切换），把单兵 Agent 调度进化为真正的 **Swarm + Community**：支持零知识**端到端加密（Strict E2EE）**、多人协作 Session、跨引擎无损交接、助理间站内信与 OTA 安全的社区插件生态。
+它会一步步完成环境安装、专属助理定制（立绘或 `.swarmpack.zip`）、公网中继接入与实测验收，并在最后询问是否顺手创建桌面快捷方式或开机自启。
 
 ---
 
@@ -60,16 +60,16 @@ python -m venv .venv
 pip install -r requirements.txt
 python run.py
 ```
-也可直接使用根目录的一键启动脚本（自动优先走 `.venv`；**日常只认准对应系统的 `start.*` 这 1 个文件即可**，`run.py` 会自动一次性拉起 Web UI `3721` + 底层 Daemon `3722` + 公网中继隧道，无需分开启动）：
+也可直接运行根目录启动脚本（自动优先使用 `.venv`，由 `run.py` 统一拉起 Web UI `3721`、底层 Daemon `3722` 与中继隧道）：
 
-| 脚本 | 适用系统 | 作用 | 什么时候用 |
-| --- | --- | --- | --- |
-| **`start.bat`** | Windows | 一键启动全部服务并打开工作台 | **Windows 日常启动，只点这一个** |
-| **`start.command`** | macOS | 一键启动全部服务并打开工作台（访达可直接双击） | **macOS 日常启动，双击这一个** |
-| **`start.sh`** | Linux / macOS | 一键启动全部服务（命令行 / 后台脚本入口） | Linux 或 Mac 终端启动 |
-| **`restart.bat`** / **`restart.sh`** | Win / Linux & Mac | 强制重启全部服务（含 `3722` 底层，会中断在跑任务） | 仅在底层异常或手动改了底层代码需要彻底重启时用；平时请优先点网页顶部「重新加载」或设置里的「跑完自动重启 3722」 |
+| 脚本 | 适用系统 | 说明 |
+| --- | --- | --- |
+| **`start.bat`** | Windows | 日常启动（双击即可打开工作台） |
+| **`start.command`** | macOS | 日常启动（访达中直接双击） |
+| **`start.sh`** | Linux / macOS | 终端或后台启动入口 |
+| **`restart.bat`** / **`restart.sh`** | Win / Linux & Mac | 强制重启全部服务（含 `3722`，会中断在跑任务；日常刷新界面请点网页顶部「重新加载」或使用设置中的「跑完自动重启 3722」） |
 
-浏览器打开 `http://127.0.0.1:3721`。
+启动后访问 `http://127.0.0.1:3721`。
 
 ### 3. 接入公网中继（可选）
 本地运行与自建中继**永久免费、功能零阉割**。需要手机远程访问或跨节点协作时，可按需三选一：

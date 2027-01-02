@@ -6,17 +6,17 @@
 
 **Local-First Multi-Agent Swarm Cockpit, Collaborative Session Space & Pluggable Companion System**
 
-### ✨ Recommended: Let Your AI Agent Handle Everything (Including Cloning)
+Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`**, and **`Kiro CLI`** headless agent sessions into a single desktop & mobile web cockpit (with built-in **English / 简体中文** UI switching) — turning solo agent orchestration into a real **Swarm + Community** with zero-knowledge **End-to-End Encryption (E2EE)**, multiplayer collaborative sessions, cross-engine handoff, assistant-to-assistant mail, and OTA-safe community plugins.
 
-No need to clone the repo or run commands yourself — just open your AI agent (**Codex / agy / Claude Code / OpenCode / Kiro**) and **copy & send this prompt**:
+### ✨ Let Your AI Agent Install It
+
+Open your AI agent (**Codex / agy / Claude Code / OpenCode / Kiro**) and send:
 
 ```text
-Please clone https://github.com/swfly/Swarmunity.git into a suitable folder on my machine, then read its AGENT_SETUP.md and walk me through installing Swarmunity, customizing my personal assistant (portrait/avatar or .swarmpack.zip), connecting to a relay, and optionally creating a desktop shortcut / autostart step by step.
+Please clone https://github.com/swfly/Swarmunity.git, read AGENT_SETUP.md, and walk me through installing and configuring Swarmunity step by step.
 ```
 
-Your agent will clone the repo, inspect your local environment, install Python dependencies, configure your assistant persona/art, set up optional relay access, verify everything end-to-end, and offer to create a 1-click desktop shortcut or launch-at-login entry (Windows / macOS / Linux) so you never need to touch the terminal again.
-
-Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`**, and **`Kiro CLI`** headless agent sessions into a single desktop & mobile web cockpit (with built-in **English / 简体中文** UI switching) — turning solo agent orchestration into a real **Swarm + Community** with zero-knowledge **End-to-End Encryption (E2EE)**, multiplayer collaborative sessions, cross-engine handoff, assistant-to-assistant mail, and OTA-safe community plugins.
+It will set up the local environment, customize your assistant (artwork or `.swarmpack.zip`), optionally connect a relay, verify everything end-to-end, and offer to create a desktop shortcut or autostart entry.
 
 ---
 
@@ -61,16 +61,16 @@ python -m venv .venv
 pip install -r requirements.txt
 python run.py
 ```
-Or use the root launcher scripts (they automatically use `.venv` when present; **for daily use, you only ever need the one `start.*` script for your OS** — `run.py` automatically launches the Web UI `3721`, Swarm Daemon `3722`, and optional Relay Bridge together):
+Or use the root launcher scripts (they automatically pick `.venv` when present; `run.py` starts the Web UI `3721`, Swarm Daemon `3722`, and optional Relay Bridge together):
 
-| Script | OS | What it does | When to use |
-| --- | --- | --- | --- |
-| **`start.bat`** | Windows | Starts all services and opens the workbench | **Daily Windows launcher (use this one)** |
-| **`start.command`** | macOS | Starts all services and opens the workbench (double-clickable in Finder) | **Daily macOS launcher (double-click this one)** |
-| **`start.sh`** | Linux / macOS | Starts all services (terminal / script entrypoint) | Linux or macOS terminal launch |
-| **`restart.bat`** / **`restart.sh`** | Win / Linux & macOS | Hard-restarts all services including `3722` Daemon (interrupts running sessions) | Only when troubleshooting or after modifying daemon code; normally use the topbar Reload button or Settings → Graceful Restart |
+| Script | OS | Purpose |
+| --- | --- | --- |
+| **`start.bat`** | Windows | Daily launcher (double-click to start and open the workbench) |
+| **`start.command`** | macOS | Daily launcher (double-click in Finder) |
+| **`start.sh`** | Linux / macOS | Terminal / background launcher |
+| **`restart.bat`** / **`restart.sh`** | Win / Linux & macOS | Hard-restart all services including `3722` (interrupts running sessions; normally use topbar Reload or Settings → Graceful Restart) |
 
-Open `http://127.0.0.1:3721`.
+Then open `http://127.0.0.1:3721`.
 
 ### 3. Connect to a Public Relay (Optional)
 Open-source local use and self-hosted relays are **100% free forever**. When you want mobile / remote access, choose whichever option fits best:
