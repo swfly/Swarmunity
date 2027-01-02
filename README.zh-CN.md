@@ -60,10 +60,14 @@ python -m venv .venv
 pip install -r requirements.txt
 python run.py
 ```
-也可直接使用内置的跨平台一键启动脚本（会自动优先使用 `.venv`）：
-- **Windows**：双击 `start.bat`（重启双击 `restart.bat`）
-- **macOS**：在访达（Finder）里直接双击 `start.command`，或终端执行 `./start.sh`（重启 `./restart.sh`）
-- **Linux**：终端执行 `./start.sh`（重启 `./restart.sh`）
+也可直接使用根目录的一键启动脚本（自动优先走 `.venv`；**日常只认准对应系统的 `start.*` 这 1 个文件即可**，`run.py` 会自动一次性拉起 Web UI `3721` + 底层 Daemon `3722` + 公网中继隧道，无需分开启动）：
+
+| 脚本 | 适用系统 | 作用 | 什么时候用 |
+| --- | --- | --- | --- |
+| **`start.bat`** | Windows | 一键启动全部服务并打开工作台 | **Windows 日常启动，只点这一个** |
+| **`start.command`** | macOS | 一键启动全部服务并打开工作台（访达可直接双击） | **macOS 日常启动，双击这一个** |
+| **`start.sh`** | Linux / macOS | 一键启动全部服务（命令行 / 后台脚本入口） | Linux 或 Mac 终端启动 |
+| **`restart.bat`** / **`restart.sh`** | Win / Linux & Mac | 强制重启全部服务（含 `3722` 底层，会中断在跑任务） | 仅在底层异常或手动改了底层代码需要彻底重启时用；平时请优先点网页顶部「重新加载」或设置里的「跑完自动重启 3722」 |
 
 浏览器打开 `http://127.0.0.1:3721`。
 

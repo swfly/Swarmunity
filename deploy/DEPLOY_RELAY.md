@@ -105,7 +105,7 @@
    （如果公网主机还没配域名，也可以直接写 `"http://你的公网IP:8721"`，桥接客户端会自动转换成 `ws://.../tunnel/ws`。）
 
 2. 启动方式二选一：
-   - **随 `start.bat` 自动拉起**：只要 `relay.json` 里 `"enabled": true`，运行 `start.bat` 时会自动在后台无窗口拉起桥接客户端；
-   - **独立测试启动**：双击 `start-bridge.bat`，可在终端里直观看到连接与自动重连状态。
+   - **随 `start.bat` / `start.sh` 自动拉起（推荐）**：只要 `relay.json` 里 `"enabled": true`，正常启动时会自动在后台无窗口拉起桥接客户端；
+   - **独立调试桥接**：在终端执行 `python -m zhongling.bridge`，可在前台直观看到连接与自动重连日志。
 
 3. 打开手机或外网电脑浏览器访问 `https://zl.yourdomain.com`，输入 **主机识别码 (`node_id`)** + **访问密码** 即可进入与本机完全一致的钟灵指挥台！

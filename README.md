@@ -61,10 +61,14 @@ python -m venv .venv
 pip install -r requirements.txt
 python run.py
 ```
-Or use the included cross-platform launchers (they automatically pick `.venv` if present):
-- **Windows**: Double-click `start.bat` (`restart.bat` to restart)
-- **macOS**: Double-click `start.command` in Finder, or run `./start.sh` (`./restart.sh` to restart)
-- **Linux**: Run `./start.sh` (`./restart.sh` to restart)
+Or use the root launcher scripts (they automatically use `.venv` when present; **for daily use, you only ever need the one `start.*` script for your OS** — `run.py` automatically launches the Web UI `3721`, Swarm Daemon `3722`, and optional Relay Bridge together):
+
+| Script | OS | What it does | When to use |
+| --- | --- | --- | --- |
+| **`start.bat`** | Windows | Starts all services and opens the workbench | **Daily Windows launcher (use this one)** |
+| **`start.command`** | macOS | Starts all services and opens the workbench (double-clickable in Finder) | **Daily macOS launcher (double-click this one)** |
+| **`start.sh`** | Linux / macOS | Starts all services (terminal / script entrypoint) | Linux or macOS terminal launch |
+| **`restart.bat`** / **`restart.sh`** | Win / Linux & macOS | Hard-restarts all services including `3722` Daemon (interrupts running sessions) | Only when troubleshooting or after modifying daemon code; normally use the topbar Reload button or Settings → Graceful Restart |
 
 Open `http://127.0.0.1:3721`.
 
