@@ -37,28 +37,15 @@ EXCLUDED_PY_MODULES = {
     "relay.py",
 }
 
-DEFAULT_AVATAR_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1e2433"/>
-      <stop offset="100%" stop-color="#111622"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#fbbf24"/>
-    </linearGradient>
-  </defs>
-  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
-  <circle cx="64" cy="64" r="34" fill="none" stroke="url(#accent)" stroke-width="5" opacity="0.9"/>
-  <circle cx="64" cy="64" r="12" fill="url(#accent)"/>
-  <circle cx="64" cy="30" r="5" fill="#fbbf24"/>
-  <circle cx="93" cy="81" r="5" fill="#fbbf24"/>
-  <circle cx="35" cy="81" r="5" fill="#fbbf24"/>
-  <line x1="64" y1="35" x2="64" y2="52" stroke="#fbbf24" stroke-width="3" opacity="0.7"/>
-  <line x1="89" y1="78" x2="74" y2="70" stroke="#fbbf24" stroke-width="3" opacity="0.7"/>
-  <line x1="39" y1="78" x2="54" y2="70" stroke="#fbbf24" stroke-width="3" opacity="0.7"/>
-</svg>
-"""
+DEFAULT_AVATAR_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="#151619">'
+    '<rect x="0" y="0" width="512" height="512" rx="0" fill="#c0f54e"/>'
+    '<g transform="translate(81 81) scale(3.5)"><g transform="translate(3 0.5) scale(0.94)">'
+    '<g transform="rotate(0 50 50)"><path d="M25 5H73A14.5 14.5 0 0 1 73 34H41.74Z"/></g>'
+    '<g transform="rotate(120 50 50)"><path d="M25 5H73A14.5 14.5 0 0 1 73 34H41.74Z"/></g>'
+    '<g transform="rotate(240 50 50)"><path d="M25 5H73A14.5 14.5 0 0 1 73 34H41.74Z"/></g>'
+    '<circle cx="50" cy="50" r="8.75"/></g></g></svg>\n'
+)
 
 DEFAULT_UNDERCOVER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <rect width="128" height="128" rx="28" fill="#181c24"/>
@@ -79,7 +66,7 @@ NEUTRAL_BRAND_CONFIG = {
     "undercover_short_tab": "助理",
     "undercover_rail_tag": "💼 WORKSPACE",
     "undercover_doc_title": "Swarmunity Workspace — 多代理工作台",
-    "avatar_url": "static/assets/swarmunity_avatar.svg",
+    "avatar_url": "static/assets/swarmunity_avatar.svg?v=3",
     "portrait_url": "",
     "undercover_avatar_url": "static/assets/swarmunity_undercover.svg",
     "undercover_portrait_url": "",
@@ -361,6 +348,11 @@ def collect_kit_files(relay_url: str = "", relay_alt_url: str = "") -> dict[str,
             files[p.relative_to(ROOT).as_posix()] = (p.read_bytes(), 0o644)
     files["web/assets/swarmunity_avatar.svg"] = (DEFAULT_AVATAR_SVG.encode("utf-8"), 0o644)
     files["web/assets/swarmunity_undercover.svg"] = (DEFAULT_UNDERCOVER_SVG.encode("utf-8"), 0o644)
+    orbit_dir = ROOT / "web" / "assets" / "orbit"
+    if orbit_dir.is_dir():
+        for p in sorted(orbit_dir.glob("*.svg")):
+            if p.is_file():
+                files[p.relative_to(ROOT).as_posix()] = (p.read_bytes(), 0o644)
     pwa_dir = ROOT / "web" / "pwa"
     if pwa_dir.is_dir():
         for p in sorted(pwa_dir.rglob("*")):

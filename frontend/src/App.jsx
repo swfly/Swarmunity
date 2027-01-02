@@ -392,13 +392,22 @@ export default function App() {
     document.title = a2aUnreadCount > 0 ? `(${a2aUnreadCount}封新信) ${brand.docTitle}` : brand.docTitle;
     document.documentElement.setAttribute("data-undercover", undercover ? "1" : "0");
     try {
-      document.querySelectorAll("link[rel='icon'], link[rel='apple-touch-icon']").forEach((el) => {
+      const isSvgAvatar = /\.svg(?:$|[?#])/i.test(brand.avatar);
+      document.querySelectorAll("link[rel='icon']").forEach((el) => {
         el.setAttribute("href", brand.avatar);
-        if (el.rel === "icon") {
-          if (/\.svg(?:$|[?#])/i.test(brand.avatar)) el.setAttribute("type", "image/svg+xml");
-          else el.removeAttribute("type");
+        if (isSvgAvatar) {
+          el.setAttribute("type", "image/svg+xml");
+          el.setAttribute("sizes", "any");
+        } else {
+          el.removeAttribute("type");
+          el.removeAttribute("sizes");
         }
       });
+      if (!isSvgAvatar) {
+        document.querySelectorAll("link[rel='apple-touch-icon']").forEach((el) => {
+          el.setAttribute("href", brand.avatar);
+        });
+      }
     } catch (_) {}
     try {
       if (a2aUnreadCount > 0 && typeof navigator.setAppBadge === "function") {

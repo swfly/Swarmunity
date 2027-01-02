@@ -108,8 +108,8 @@ def build_pwa_manifest_bytes(
         "start_url": root_url,
         "scope": root_url,
         "display": "standalone",
-        "theme_color": "#17191d",
-        "background_color": "#17191d",
+        "theme_color": "#151619",
+        "background_color": "#151619",
         "icons": [
             {
                 "src": "./icons/icon-192.png",

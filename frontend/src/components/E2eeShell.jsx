@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Icon } from "./Icons";
+import { appUrl } from "../api";
 import { useI18n } from "../i18n";
 import {
   E2EE_COMMIT_SHA,
@@ -407,9 +408,16 @@ export function E2eeShell({ children }) {
       <div className="e2ee-gate-screen">
         <form className="e2ee-gate-card" onSubmit={handleConnect}>
           <div className="e2ee-gate-head">
-            <div className="e2ee-gate-badge">
-              <Icon name="shield" size={14} />
-              <span>{tr("公开可信前端 · 端到端全加密 (AES-256-GCM)", "Verifiable Trusted Frontend · E2EE (AES-256-GCM)")}</span>
+            <div className="e2ee-gate-brand-row">
+              <img
+                src={appUrl("static/assets/swarmunity_avatar.svg?v=3")}
+                alt="Swarmunity"
+                className="e2ee-gate-logo"
+              />
+              <div className="e2ee-gate-badge">
+                <Icon name="shield" size={14} />
+                <span>{tr("公开可信前端 · 端到端全加密 (AES-256-GCM)", "Verifiable Trusted Frontend · E2EE (AES-256-GCM)")}</span>
+              </div>
             </div>
             <h1>Swarmunity E2EE</h1>
             <p className="muted-sm">

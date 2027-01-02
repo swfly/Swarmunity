@@ -8256,6 +8256,20 @@ textarea[rows="1"]::placeholder,
   flex-direction: column;
   gap: 14px;
 }
+.e2ee-gate-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.e2ee-gate-logo {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: block;
+  flex-shrink: 0;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
+}
 .e2ee-gate-head h1 {
   margin: 8px 0 4px;
   font-size: 20px;

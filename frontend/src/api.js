@@ -149,13 +149,18 @@ export function getBrandAssets(undercover = false, overrideCfg = null) {
     };
   }
   const portraitRaw = hidePortrait ? "" : String(cfg.portrait_url || "").trim();
+  const rawAvatarUrl = String(cfg.avatar_url || "").trim();
+  const normalizedAvatarUrl =
+    !rawAvatarUrl || rawAvatarUrl === "static/assets/swarmunity_avatar.svg"
+      ? "static/assets/swarmunity_avatar.svg?v=3"
+      : rawAvatarUrl;
   return {
     name: cfg.name || "Swarmunity",
     assistantName: cfg.assistant_name || tr("Swarmunity 助理", "Swarmunity Assistant"),
     shortTab: cfg.short_tab || tr("助理", "Assistant"),
     railTag: cfg.rail_tag || "SWARMUNITY",
     docTitle: cfg.doc_title || tr("Swarmunity — 多 Agent 托管指挥台", "Swarmunity — Multi-Agent Swarm Cockpit"),
-    avatar: appUrl(cfg.avatar_url || "static/assets/swarmunity_avatar.svg"),
+    avatar: appUrl(normalizedAvatarUrl),
     portrait: portraitRaw ? appUrl(portraitRaw) : "",
     tvhead,
     hideTvhead: hideTvhead || !tvhead,

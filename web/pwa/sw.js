@@ -2,7 +2,7 @@
 // redirects, cookies, API responses or content from signed-in users.
 const base = new URL(self.registration.scope);
 const prefix = 'swarmunity-launch:' + base.pathname + ':';
-const cacheName = prefix + '21ef425424c635e5';
+const cacheName = prefix + '0e30704e901a3934';
 const home = new URL('index.html', base).href;
 const files = new Map([
   ['index.html', 'text/html'], ['app.js', 'javascript'], ['register.js', 'javascript'],

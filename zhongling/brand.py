@@ -44,7 +44,7 @@ DEFAULT_BRAND: dict[str, Any] = {
     "undercover_short_tab": "助理",
     "undercover_rail_tag": "💼 WORKSPACE",
     "undercover_doc_title": "Swarmunity Workspace — 多代理工作台",
-    "avatar_url": "static/assets/swarmunity_avatar.svg",
+    "avatar_url": "static/assets/swarmunity_avatar.svg?v=3",
     "portrait_url": "",
     "undercover_avatar_url": "static/assets/swarmunity_undercover.svg",
     "undercover_portrait_url": "",
