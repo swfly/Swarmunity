@@ -245,15 +245,15 @@ def _build_readme(relay_url: str, relay_alt_url: str = "") -> str:
     alt_note = f"（或备用入口 `{relay_alt_url}/`）" if relay_alt_url else ""
     return f"""# Swarmunity — 多 Agent 托管节点部署包
 
-> **🤖 推荐直接交给你的 AI Agent 一键交互式配置**
->
-> 解压后，直接让你的 AI Agent（**Codex / agy / Claude Code**）在本目录执行：
->
-> ```text
-> 请阅读 AGENT_SETUP.md，按里面的步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）与公网中继接入。
-> ```
->
-> 如果你想自己手动配置，继续看下面步骤即可。
+### 🤖 推荐：直接交给你的 AI Agent 一键交互式配置
+
+解压后，打开你的 AI Agent（**Codex / agy / Claude Code / OpenCode / Kiro**），**复制下面这段话发给它即可**：
+
+```text
+请阅读 AGENT_SETUP.md，按里面的步骤一步步询问我，帮我完成 Swarmunity 安装、专属助理定制（含立绘生成/角色包导入）、公网中继接入，并在装完后帮我配好桌面快捷方式或开机自启。
+```
+
+如果你想自己手动配置，继续看下面步骤即可。
 
 支持在同一台电脑 / 服务器上无头托管多个 **`Codex`** 与 **`agy` (Antigravity)** 会话，提供桌面端 & 手机端 Web 界面、持久化 AI 助理、结果预览（图片 / HDR / PDF / HTML / 视频），并通过主动出站 WebSocket 隧道接入公网中继 **`{url_show}/`**（无需公网 IP 或端口映射）。
 

@@ -6,15 +6,15 @@
 
 **Local-First Multi-Agent Swarm Cockpit, Collaborative Session Space & Pluggable Companion System**
 
-> **✨ Recommended: Let Your AI Agent Install & Configure Everything Interactively**
->
-> After cloning this repo (or extracting a node kit), open your AI agent (**Codex / agy / Claude Code / OpenCode / Kiro**) and tell it:
->
-> ```text
-> Please read AGENT_SETUP.md and walk me through installing Swarmunity, customizing my personal assistant (portrait/avatar or .swarmpack.zip), connecting to a relay, and optionally creating a desktop shortcut / autostart step by step.
-> ```
->
-> Your agent will inspect your local environment, install Python dependencies, configure your assistant persona/art, set up optional relay access, verify everything end-to-end, and offer to create a 1-click desktop shortcut or launch-at-login entry (Windows / macOS / Linux) so you never need to touch the terminal again.
+### ✨ Recommended: Let Your AI Agent Install & Configure Everything Interactively
+
+After cloning this repo (or extracting a node kit), open your AI agent (**Codex / agy / Claude Code / OpenCode / Kiro**) and **copy & send this prompt**:
+
+```text
+Please read AGENT_SETUP.md and walk me through installing Swarmunity, customizing my personal assistant (portrait/avatar or .swarmpack.zip), connecting to a relay, and optionally creating a desktop shortcut / autostart step by step.
+```
+
+Your agent will inspect your local environment, install Python dependencies, configure your assistant persona/art, set up optional relay access, verify everything end-to-end, and offer to create a 1-click desktop shortcut or launch-at-login entry (Windows / macOS / Linux) so you never need to touch the terminal again.
 
 Swarmunity unifies your local **`agy` (Antigravity)**, **`Codex`**, **`OpenCode`**, and **`Kiro CLI`** headless agent sessions into a single desktop & mobile web cockpit (with built-in **English / 简体中文** UI switching) — turning solo agent orchestration into a real **Swarm + Community** with zero-knowledge **End-to-End Encryption (E2EE)**, multiplayer collaborative sessions, cross-engine handoff, assistant-to-assistant mail, and OTA-safe community plugins.
 
