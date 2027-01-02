@@ -445,10 +445,11 @@ export function ResultViewerModal({
       if (localLink) {
         e.preventDefault();
         const target =
+          localLink.getAttribute("data-local-url") ||
           localLink.getAttribute("data-local-path") ||
           localLink.getAttribute("href") ||
           "";
-        if (target) {
+        if (target && target !== "#") {
           const cur = info?.path || curPath;
           if (cur) setNavHistory((prev) => [...prev.slice(-19), cur]);
           setCompareMode(false);

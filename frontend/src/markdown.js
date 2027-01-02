@@ -277,7 +277,10 @@ function maybeRewriteLoopbackHttpUrl(url) {
 }
 
 function buildLinkHtml(rawUrl, renderedLabel, forceLocal = false, extraClass = "") {
-  const url = String(rawUrl || "").trim();
+  let url = String(rawUrl || "").trim();
+  if (url.startsWith("<") && url.endsWith(">") && url.length >= 2) {
+    url = url.slice(1, -1).trim();
+  }
   const isLocal = forceLocal || /^file:/i.test(url) || /^[a-zA-Z]:[\\/]/.test(url) || POSIX_LOCAL_PATH_RE.test(url);
   const cls = ["md-local-link", extraClass].filter(Boolean).join(" ");
   if (isLocal) {
@@ -402,6 +405,24 @@ function replaceMarkdownLinks(str, pushLink, pushImage = null) {
   let out = "";
   let i = 0;
   const n = str.length;
+  const skipOptionalTitleToParen = (startPos) => {
+    let p = startPos;
+    while (p < n && (str[p] === " " || str[p] === "\t")) p++;
+    if (p < n && str[p] === ")") return p;
+    if (p < n && (str[p] === '"' || str[p] === "'")) {
+      const q = str[p++];
+      while (p < n && str[p] !== q) {
+        if (str[p] === "\n" || str[p] === "\r") return -1;
+        if (str[p] === "\\" && p + 1 < n && str[p + 1] === q) p += 2;
+        else p++;
+      }
+      if (p >= n || str[p] !== q) return -1;
+      p++;
+      while (p < n && (str[p] === " " || str[p] === "\t")) p++;
+      if (p < n && str[p] === ")") return p;
+    }
+    return -1;
+  };
   while (i < n) {
     const openB = str.indexOf("[", i);
     if (openB === -1) {
@@ -416,34 +437,71 @@ function replaceMarkdownLinks(str, pushLink, pushImage = null) {
       continue;
     }
     let j = closeB + 2;
-    let depth = 0;
+    while (j < n && (str[j] === " " || str[j] === "\t")) j++;
+    let url = "";
+    let endParen = -1;
     let valid = false;
-    while (j < n) {
-      const ch = str[j];
-      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") break;
-      if (ch === "(") depth++;
-      else if (ch === ")") {
-        if (depth === 0) {
-          valid = true;
+    if (j < n && str[j] === "<") {
+      // CommonMark angle-bracketed destination: [label](<path with spaces or parens>)
+      let k = j + 1;
+      let closeAngle = -1;
+      while (k < n) {
+        const ch = str[k];
+        if (ch === "\n" || ch === "\r" || ch === "<") break;
+        if (ch === ">") {
+          closeAngle = k;
           break;
         }
-        depth--;
+        k++;
       }
-      j++;
+      if (closeAngle !== -1) {
+        const candEnd = skipOptionalTitleToParen(closeAngle + 1);
+        if (candEnd !== -1) {
+          url = str.slice(j + 1, closeAngle).trim();
+          endParen = candEnd;
+          valid = true;
+        }
+      }
+    } else {
+      const urlStart = j;
+      let depth = 0;
+      while (j < n) {
+        const ch = str[j];
+        if (ch === " " || ch === "\t") {
+          const candEnd = skipOptionalTitleToParen(j);
+          if (candEnd !== -1 && depth === 0) {
+            url = str.slice(urlStart, j);
+            endParen = candEnd;
+            valid = true;
+          }
+          break;
+        }
+        if (ch === "\n" || ch === "\r") break;
+        if (ch === "(") depth++;
+        else if (ch === ")") {
+          if (depth === 0) {
+            url = str.slice(urlStart, j);
+            endParen = j;
+            valid = true;
+            break;
+          }
+          depth--;
+        }
+        j++;
+      }
     }
     const label = str.slice(openB + 1, closeB);
-    const url = str.slice(closeB + 2, j);
     if (isImage && valid && url && !label.includes("\n")) {
       const imgTok = pushImage(url, label);
       if (imgTok) {
         out += str.slice(i, openB - 1) + imgTok;
-        i = j + 1;
+        i = endParen + 1;
         continue;
       }
     }
     if (valid && label && url && !label.includes("\n")) {
       out += str.slice(i, openB) + pushLink(url, label);
-      i = j + 1;
+      i = endParen + 1;
     } else {
       out += str.slice(i, openB + 1);
       i = openB + 1;

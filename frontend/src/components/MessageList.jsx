@@ -125,9 +125,9 @@ function extractResultPaths(rawText, { cwd = "", sshHost = "" } = {}) {
     push(p, true);
     return " ";
   });
-  // 2) Markdown images ![alt](path) (supports both relative & absolute paths)
-  rest = rest.replace(/!\[[^\]\n]*\]\(([^)\s]+)\)/g, (_, p) => {
-    push(p, true);
+  // 2) Markdown images ![alt](path) or ![alt](<path with spaces>) (supports both relative & absolute paths)
+  rest = rest.replace(/!\[[^\]\n]*\]\((?:<([^>\n]+)>|([^)\s]+))\)/g, (_, p1, p2) => {
+    push(p1 || p2, true);
     return " ";
   });
   // 3) file:// URLs
