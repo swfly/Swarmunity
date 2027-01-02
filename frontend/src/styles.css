@@ -12361,7 +12361,7 @@ textarea[rows="1"]::placeholder,
   position: fixed;
   right: 18px;
   bottom: 20px;
-  z-index: 950;
+  z-index: 1350;
   width: min(370px, calc(100vw - 24px));
   padding: 12px 14px;
   border-radius: 13px;
