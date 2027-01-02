@@ -2778,7 +2778,26 @@ Default response language: natural, concise English (unless the user writes in a
             pending_question = self._resolve_pending_question_locked(eff)
             msg_count = len(self._messages)
             last_msg_id = str(self._messages[-1].get("id") or "") if self._messages else ""
-            msgs = [dict(m) for m in self._messages[-_UI_VISIBLE_MESSAGES:]] if include_messages else None
+            if include_messages:
+                msgs = []
+                for m in self._messages[-_UI_VISIBLE_MESSAGES:]:
+                    md = dict(m)
+                    raw_tools = md.get("tools")
+                    if isinstance(raw_tools, list) and raw_tools:
+                        compact_tools = []
+                        for t in raw_tools:
+                            if not isinstance(t, dict):
+                                continue
+                            td = dict(t)
+                            title = td.get("title")
+                            if isinstance(title, str) and len(title) > 240:
+                                collapsed = " ".join(title.split())
+                                td["title"] = collapsed[:240] + ("…" if len(collapsed) > 240 else "")
+                            compact_tools.append(td)
+                        md["tools"] = compact_tools
+                    msgs.append(md)
+            else:
+                msgs = None
             if msgs is not None and pending_question and msgs and msgs[-1].get("id") == pending_question["message_id"]:
                 msgs[-1]["ask_questions"] = pending_question["questions"]
             if self._streaming_message is not None:

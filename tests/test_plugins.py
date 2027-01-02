@@ -356,6 +356,48 @@ class PluginManagerTests(unittest.TestCase):
                 for pid, _, expected in cases:
                     self.assertEqual(by_id.get(pid), expected)
 
+    def test_plugin_api_auto_etag_304(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = PluginManager(plugins_dir=Path(tmp) / "plugins", data_dir=Path(tmp) / "data")
+            zbytes = _make_plugin_zip(
+                {
+                    "plugin.json": json.dumps(
+                        {"id": "etag-demo", "name": "ETag Demo", "backend": "backend.py"}
+                    ),
+                    "backend.py": (
+                        "def register(router, ctx):\n"
+                        "    state = {'v': 1}\n"
+                        "    @router.get('/state')\n"
+                        "    def get_state():\n"
+                        "        return dict(state)\n"
+                        "    @router.post('/bump')\n"
+                        "    def bump():\n"
+                        "        state['v'] += 1\n"
+                        "        return dict(state)\n"
+                    ),
+                }
+            )
+            mgr.import_zip(zbytes)
+            with mock.patch.object(ui_server, "plugin_mgr", mgr):
+                client = TestClient(ui_server.app, raise_server_exceptions=False)
+                r1 = client.get("/api/plugin-api/etag-demo/state")
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json(), {"v": 1})
+                etag1 = r1.headers.get("etag") or ""
+                self.assertTrue(etag1.startswith('W/"'))
+
+                r2 = client.get("/api/plugin-api/etag-demo/state", headers={"If-None-Match": etag1})
+                self.assertEqual(r2.status_code, 304)
+                self.assertEqual(r2.content, b"")
+
+                r_post = client.post("/api/plugin-api/etag-demo/bump")
+                self.assertEqual(r_post.status_code, 200)
+                r3 = client.get("/api/plugin-api/etag-demo/state", headers={"If-None-Match": etag1})
+                self.assertEqual(r3.status_code, 200)
+                self.assertEqual(r3.json(), {"v": 2})
+                self.assertNotEqual(r3.headers.get("etag"), etag1)
+            mgr.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

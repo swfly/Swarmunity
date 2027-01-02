@@ -849,10 +849,112 @@ class PluginBackendASGI:
         new_scope["root_path"] = ""
         new_scope["path"] = sub_path
         new_scope["raw_path"] = sub_path.encode("utf-8")
+
+        is_http_get = scope["type"] == "http" and str(scope.get("method") or "").upper() == "GET"
+        if not is_http_get:
+            try:
+                await sub_app(new_scope, receive, send)
+            except Exception as exc:
+                if scope["type"] == "http":
+                    resp = JSONResponse(
+                        status_code=500,
+                        content={"detail": f"插件 {pid} 后端执行出错：{type(exc).__name__}: {exc}"},
+                    )
+                    await resp(scope, receive, send)
+            return
+
+        # Auto weak-ETag / 304 for plugin GET JSON responses (<= 2 MiB) lacking an explicit ETag
+        req_inm = ""
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"if-none-match":
+                req_inm = v.decode("latin-1", errors="ignore").strip()
+                break
+
+        max_etag_bytes = 2 * 1024 * 1024
+        started = False
+        buffering = False
+        start_msg: dict[str, Any] | None = None
+        buf_chunks: list[bytes] = []
+        buf_size = 0
+
+        async def _etag_send(message: dict[str, Any]) -> None:
+            nonlocal started, buffering, start_msg, buf_size
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status = int(message.get("status") or 200)
+                hdrs = list(message.get("headers") or ())
+                ct = ""
+                has_etag = False
+                for hk, hv in hdrs:
+                    lk = hk.lower()
+                    if lk == b"content-type":
+                        ct = hv.decode("latin-1", errors="ignore").lower()
+                    elif lk == b"etag":
+                        has_etag = True
+                if status == 200 and not has_etag and "application/json" in ct:
+                    buffering = True
+                    start_msg = {"type": "http.response.start", "status": status, "headers": hdrs}
+                    return
+                started = True
+                await send(message)
+                return
+
+            if mtype == "http.response.body" and buffering:
+                chunk = bytes(message.get("body") or b"")
+                more = bool(message.get("more_body"))
+                if chunk:
+                    buf_chunks.append(chunk)
+                    buf_size += len(chunk)
+                if buf_size > max_etag_bytes:
+                    buffering = False
+                    started = True
+                    assert start_msg is not None
+                    await send(start_msg)
+                    await send({"type": "http.response.body", "body": b"".join(buf_chunks), "more_body": more})
+                    buf_chunks.clear()
+                    return
+                if more:
+                    return
+                buffering = False
+                started = True
+                body = b"".join(buf_chunks)
+                buf_chunks.clear()
+                etag = f'W/"{hashlib.sha256(body).hexdigest()[:20]}"'
+                matched = bool(
+                    req_inm
+                    and (
+                        req_inm == etag
+                        or etag in [p.strip() for p in req_inm.split(",") if p.strip()]
+                    )
+                )
+                assert start_msg is not None
+                orig_hdrs = list(start_msg["headers"])
+                if matched:
+                    keep = [
+                        (hk, hv)
+                        for hk, hv in orig_hdrs
+                        if hk.lower() not in (b"content-length", b"content-type", b"content-encoding", b"etag", b"cache-control")
+                    ]
+                    keep.append((b"etag", etag.encode("latin-1")))
+                    keep.append((b"cache-control", b"no-cache"))
+                    await send({"type": "http.response.start", "status": 304, "headers": keep})
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                    return
+                has_cc = any(hk.lower() == b"cache-control" for hk, _ in orig_hdrs)
+                out_hdrs = list(orig_hdrs)
+                out_hdrs.append((b"etag", etag.encode("latin-1")))
+                if not has_cc:
+                    out_hdrs.append((b"cache-control", b"no-cache"))
+                await send({"type": "http.response.start", "status": 200, "headers": out_hdrs})
+                await send({"type": "http.response.body", "body": body, "more_body": False})
+                return
+
+            await send(message)
+
         try:
-            await sub_app(new_scope, receive, send)
+            await sub_app(new_scope, receive, _etag_send)
         except Exception as exc:
-            if scope["type"] == "http":
+            if not started:
                 resp = JSONResponse(
                     status_code=500,
                     content={"detail": f"插件 {pid} 后端执行出错：{type(exc).__name__}: {exc}"},

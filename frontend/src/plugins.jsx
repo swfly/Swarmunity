@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EMOJI_TO_ICON, Icon } from "./components/Icons";
-import { api, appUrl } from "./api";
+import { api, apiConditional, appUrl } from "./api";
 import { CUSTOM_UI_SDK, isCustomUiSafeMode } from "./customUi";
 
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -24,12 +24,37 @@ export function readPluginOnlyParams() {
 
 export function makePluginSdk(pluginId) {
   const pid = encodeURIComponent(String(pluginId || ""));
+  const getCache = new Map();
   return Object.freeze({
     ...CUSTOM_UI_SDK,
     pluginId: String(pluginId || ""),
-    pluginApi: (path = "/", options = {}) => {
+    pluginApi: async (path = "/", options = {}) => {
       const clean = String(path || "").startsWith("/") ? String(path) : `/${String(path || "")}`;
-      return api(`/api/plugin-api/${pid}${clean}`, options);
+      const fullPath = `/api/plugin-api/${pid}${clean}`;
+      const method = String(options?.method || "GET").toUpperCase();
+      const canUseEtag =
+        method === "GET" &&
+        !options?.body &&
+        !options?.signal &&
+        !options?.headers?.["If-None-Match"] &&
+        !options?.headers?.["if-none-match"];
+      if (!canUseEtag) {
+        return api(fullPath, options);
+      }
+      const prev = getCache.get(fullPath);
+      const etagBox = { current: prev?.etag || "" };
+      const { notModified, data } = await apiConditional(fullPath, etagBox);
+      if (notModified && prev) {
+        return prev.data;
+      }
+      if (etagBox.current && data !== undefined) {
+        if (getCache.size >= 32) {
+          const oldestKey = getCache.keys().next().value;
+          if (oldestKey !== undefined) getCache.delete(oldestKey);
+        }
+        getCache.set(fullPath, { etag: etagBox.current, data });
+      }
+      return data;
     },
     pluginAssetUrl: (relPath = "") => {
       const clean = String(relPath || "").replace(/^\/+/, "");

@@ -849,6 +849,7 @@ class StyleMemoryManager:
         self._profile: dict[str, Any] = self._load_profile()
         self._session_digests: dict[str, dict[str, Any]] = self._load_session_digests()
         self._predictions: dict[str, dict[str, Any]] = self._load_predictions()
+        self._known_managed_ids: set[str] = set()
         self._injected_turns: dict[str, str] = self._load_injected_turns()
         self._learning: bool = False
         self._learn_status: str = ""
@@ -1247,8 +1248,13 @@ class StyleMemoryManager:
 
     def get_predictions_map(self) -> dict[str, Any]:
         with self._lock:
+            known = self._known_managed_ids
+            if known:
+                preds = {k: v for k, v in self._predictions.items() if k in known}
+            else:
+                preds = dict(self._predictions)
             return {
-                "predictions": dict(self._predictions),
+                "predictions": preds,
                 "predicting_ids": sorted(self._predicting_ids),
                 "learning": self._learning,
                 "learn_status": self._learn_status,
@@ -2929,6 +2935,10 @@ Do NOT call any tools. Output ONLY the strict JSON object in English (recap_one_
                         r = c.get(f"{base}/api/snapshot")
                         if r.status_code == 200:
                             items = (r.json() or {}).get("items") or []
+                            live_ids = {str(it.get("work_id") or "") for it in items if it.get("work_id")}
+                            if live_ids:
+                                with self._lock:
+                                    self._known_managed_ids = live_ids
                             for it in items:
                                 if self._stop_evt.is_set():
                                     break

@@ -368,7 +368,9 @@ export default function App() {
   const a2aSummaryEtagRef = useRef("");
   const predEtagRef = useRef("");
   const chatStreamEtagRef = useRef("");
+  const chatFullEtagRef = useRef("");
   const lastChatMsgCountRef = useRef(-1);
+  const lastChatMsgIdRef = useRef("");
   const lastStreamResyncRef = useRef(0);
   const lastWatchersSigRef = useRef("");
   const lastA2ASigRef = useRef("");
@@ -1258,9 +1260,11 @@ export default function App() {
   const applyChatState = useCallback((data) => {
     if (!data) return;
     if (Array.isArray(data.messages)) {
-      lastChatMsgCountRef.current = data.messages.length;
       const last = data.messages[data.messages.length - 1];
-      const sig = `${data.messages.length}:${last?.id || ""}:${String(last?.content || "").length}:${last?.ask_questions?.length || 0}`;
+      lastChatMsgCountRef.current =
+        typeof data.message_count === "number" ? data.message_count : data.messages.length;
+      lastChatMsgIdRef.current = String(data.last_message_id || last?.id || "");
+      const sig = `${lastChatMsgCountRef.current}:${data.messages.length}:${last?.id || ""}:${String(last?.content || "").length}:${last?.ask_questions?.length || 0}`;
       if (sig !== lastChatMsgsSigRef.current) {
         lastChatMsgsSigRef.current = sig;
         setChatMessages(data.messages);
@@ -1297,18 +1301,25 @@ export default function App() {
     prevChatBusyRef.current = running;
   }, []);
 
+  const fetchChatFull = useCallback(
+    async (force = false) => {
+      if (force) chatFullEtagRef.current = "";
+      const { notModified, data } = await apiConditional("/api/chat", chatFullEtagRef);
+      if (!mountedRef.current || notModified || !data) return { notModified, data: null };
+      applyChatState(data);
+      return { notModified: false, data };
+    },
+    [applyChatState]
+  );
+
   useEffect(() => {
     const onChatRefresh = () => {
       if (chatSendingRef.current) return;
-      api("/api/chat")
-        .then((d) => {
-          if (mountedRef.current) applyChatState(d);
-        })
-        .catch(() => {});
+      fetchChatFull().catch(() => {});
     };
     window.addEventListener("swarmunity:chat-refresh", onChatRefresh);
     return () => window.removeEventListener("swarmunity:chat-refresh", onChatRefresh);
-  }, [applyChatState]);
+  }, [fetchChatFull]);
 
   const refreshWatchers = useCallback(async () => {
     try {
@@ -1334,7 +1345,7 @@ export default function App() {
           latestHist.id !== lastRoutineHistIdRef.current &&
           latestHist.status === "ok"
         ) {
-          api("/api/chat").then((d) => applyChatState(d)).catch(() => {});
+          fetchChatFull().catch(() => {});
           toast(`⏰ 定时提醒：${latestHist.title || "已触发"}`, "ok");
         }
         if (latestHist?.id) {
@@ -1474,11 +1485,12 @@ export default function App() {
   useEffect(() => {
     if (watchers.length === 0) return;
     const timer = setInterval(async () => {
+      if (document.hidden) return;
       try {
         const res = await api("/api/watchers");
         const next = Array.isArray(res?.watchers) ? res.watchers : [];
         if (next.length < watchers.length) {
-          api("/api/chat").then((d) => applyChatState(d)).catch(() => {});
+          fetchChatFull().catch(() => {});
           api("/api/snapshot").then((s) => applySnapshot(s, false)).catch(() => {});
         }
         const sig = JSON.stringify(next);
@@ -1489,20 +1501,21 @@ export default function App() {
       } catch (_) {}
     }, 6000);
     return () => clearInterval(timer);
-  }, [watchers.length, applyChatState, applySnapshot]);
+  }, [watchers.length, fetchChatFull, applySnapshot]);
 
   const isChatTimerSleeping = String(chatStatusDetail || "").includes("定时等待");
 
   const hasChatQueue = chatQueue.length > 0;
 
   // Live streaming poll ONLY while Zhongling Assistant is actively generating (or has queued follow-ups):
-  // Uses lightweight ?stream_only=1 + ETag/304 (1 KB or 0 B instead of 116 KB full history!) and fetches full history ONCE on completion.
+  // Uses lightweight ?stream_only=1 + ETag/304 (1 KB or 0 B instead of full history!) and fetches full history ONCE on completion/new message.
   useEffect(() => {
     if (!chatBusy && !hasChatQueue) return;
     let alive = true;
     let pollingInFlight = false;
     chatStreamEtagRef.current = "";
-    const intervalMs = voiceCallOpen ? 300 : !isChatTimerSleeping && (chatOpen || isMobile) ? 400 : 2500;
+    const viewingAssistant = chatOpen || (isMobile && !selectedWorkId && !activeExternalCollab);
+    const intervalMs = voiceCallOpen ? 300 : !isChatTimerSleeping && viewingAssistant ? 400 : 2500;
     const poll = async () => {
       if (pollingInFlight || chatSendingRef.current || (document.hidden && !voiceCallOpen)) return;
       pollingInFlight = true;
@@ -1512,15 +1525,17 @@ export default function App() {
         const wasRunning = prevChatBusyRef.current;
         const completed = wasRunning && !data.running;
         const countChanged =
-          typeof data.message_count === "number" &&
-          lastChatMsgCountRef.current >= 0 &&
-          data.message_count !== lastChatMsgCountRef.current;
+          (typeof data.message_count === "number" &&
+            lastChatMsgCountRef.current >= 0 &&
+            data.message_count !== lastChatMsgCountRef.current) ||
+          (Boolean(data.last_message_id) &&
+            Boolean(lastChatMsgIdRef.current) &&
+            data.last_message_id !== lastChatMsgIdRef.current);
         if (completed || countChanged) {
           let appliedFull = false;
           try {
-            const full = await api("/api/chat");
-            if (mountedRef.current) {
-              applyChatState(full);
+            const res = await fetchChatFull();
+            if (mountedRef.current && res.data) {
               appliedFull = true;
             }
           } catch (_) {}
@@ -1554,7 +1569,7 @@ export default function App() {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [chatBusy, hasChatQueue, voiceCallOpen, chatOpen, isMobile, isChatTimerSleeping, applyChatState, applySnapshot, refreshWatchers, refreshBrandAndEngine]);
+  }, [chatBusy, hasChatQueue, voiceCallOpen, chatOpen, isMobile, selectedWorkId, activeExternalCollab, isChatTimerSleeping, applyChatState, fetchChatFull, applySnapshot, refreshWatchers, refreshBrandAndEngine]);
 
   const openChat = async () => {
     setSelectedWorkId(null);
@@ -1563,8 +1578,7 @@ export default function App() {
     setChatOpen(true);
     refreshWatchers();
     try {
-      const data = await api("/api/chat");
-      applyChatState(data);
+      await fetchChatFull();
     } catch (_) {}
   };
 
@@ -1687,8 +1701,7 @@ export default function App() {
   const loadChatHistory = async () => {
     refreshWatchers();
     try {
-      const data = await api("/api/chat");
-      applyChatState(data);
+      await fetchChatFull();
     } catch (_) {}
   };
 
