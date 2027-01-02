@@ -3,11 +3,12 @@
  * probe http://127.0.0.1:3721/api/local-probe (250ms timeout) + /api/auth/me.
  *
  * Chromium 142+ enforces Local Network Access permission (`loopback-network` /
- * `local-network-access`). When permission is still `prompt`, a 250ms auto-abort
- * would kill the browser prompt before the user can click Allow — so early auto-probe
- * runs only when already `granted` (or on browsers without this permission API), while
- * the desktop topbar offers a 1-click "⚡ 本机直连" button that triggers the browser
- * permission prompt cleanly and enables automatic redirect on all subsequent visits.
+ * `local-network-access`):
+ * - `denied`: skip immediately (0ms).
+ * - `prompt`: fire a non-aborted background probe so Chromium can display its native
+ *   permission prompt without blocking startup or flashing away at 250ms; current visit
+ *   stays on relay, and once allowed, subsequent visits auto-redirect seamlessly.
+ * - `granted` / `unsupported`: race 250ms probe and auto-redirect before mount.
  */
 
 import { appUrl } from "./api";
@@ -16,7 +17,6 @@ export const FORCE_RELAY_STORAGE_KEY = "zl_force_relay";
 export const LOCAL_PROBE_URL = "http://127.0.0.1:3721/api/local-probe";
 export const LOCAL_PROBE_TIMEOUT_MS = 250;
 export const AUTH_ME_TIMEOUT_MS = 1500;
-export const MANUAL_PROBE_TIMEOUT_MS = 15000;
 
 const REMOTE_RELAY_HOST_RE = /^(www|v|r\d+)\.smucloud\.com$/i;
 const MOBILE_OR_INAPP_UA_RE = /MicroMessenger|WeCom|QQ\/|iPhone|iPad|iPod|Android|Mobile/i;
@@ -170,22 +170,22 @@ export async function tryRedirectToLocalWorkbench(env = null) {
   if (!shouldRunLocalProbe(env)) return false;
 
   const perm = await queryLoopbackPermission(env);
-  // Avoid auto-aborting Chromium's first-time Local Network Access prompt in 250ms;
-  // once user grants once via the topbar button (or browser settings), auto-redirect runs seamlessly.
-  if (perm === "prompt" || perm === "denied") return false;
+  if (perm === "denied") return false;
+  if (perm === "prompt") {
+    // Trigger browser's native Local Network Access prompt in the background without
+    // aborting at 250ms or blocking startup; once allowed, subsequent visits auto-redirect.
+    const fetchFn = env?.fetch || fetch;
+    const probeUrl = env?.probeUrl || LOCAL_PROBE_URL;
+    try {
+      Promise.resolve(
+        fetchFn(probeUrl, { method: "GET", mode: "cors", credentials: "omit", cache: "no-store" })
+      ).catch(() => {});
+    } catch (_) {}
+    return false;
+  }
 
   const probeTimeoutMs = Number(env?.timeoutMs ?? LOCAL_PROBE_TIMEOUT_MS);
   const authTimeoutMs = Number(env?.authTimeoutMs ?? AUTH_ME_TIMEOUT_MS);
   const res = await runProbeAndRedirect({ env, probeTimeoutMs, authTimeoutMs });
   return Boolean(res.redirected);
-}
-
-export async function triggerManualLocalDirectConnect(env = null) {
-  const perm = await queryLoopbackPermission(env);
-  if (perm === "denied") {
-    return { redirected: false, reason: "permission_denied" };
-  }
-  const probeTimeoutMs = Number(env?.timeoutMs ?? MANUAL_PROBE_TIMEOUT_MS);
-  const authTimeoutMs = Number(env?.authTimeoutMs ?? Math.max(AUTH_ME_TIMEOUT_MS, 5000));
-  return runProbeAndRedirect({ env, probeTimeoutMs, authTimeoutMs });
 }

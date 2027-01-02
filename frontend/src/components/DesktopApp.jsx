@@ -28,7 +28,6 @@ import {
   sortStableItems,
 } from "../api";
 import { useI18n, tr as globalTr } from "../i18n";
-import { shouldRunLocalProbe, triggerManualLocalDirectConnect } from "../localProbe";
 import { renderInlineMd, renderMarkdown } from "../markdown";
 import { PluginToolbarSlot } from "../plugins";
 import { useBackdropClose } from "../hooks/useBackdropClose";
@@ -1131,46 +1130,6 @@ export function DesktopApp({
   const chatStickBottomRef = useRef(true);
   const lastChatTailIdRef = useRef("");
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [probingLocal, setProbingLocal] = useState(false);
-  const canShowLocalDirect = useMemo(() => Boolean(remoteMode && shouldRunLocalProbe()), [remoteMode]);
-  const handleTryLocalDirect = async () => {
-    if (probingLocal) return;
-    setProbingLocal(true);
-    try {
-      const res = await triggerManualLocalDirectConnect();
-      if (res?.redirected) return;
-      if (res?.reason === "permission_denied") {
-        toast(
-          tr(
-            "浏览器已拒绝「本地网络访问」权限，请点击地址栏左侧图标允许后再试",
-            "Browser denied Local Network Access; allow it via the address bar site settings icon and retry"
-          ),
-          "warn",
-          { duration: 5000 }
-        );
-      } else if (res?.reason === "node_mismatch") {
-        toast(
-          tr(
-            `本机运行的是节点「${res.localNodeId}」，与当前中继节点「${res.expectedNodeId}」不同`,
-            `Local host runs node "${res.localNodeId}", which differs from current relay node "${res.expectedNodeId}"`
-          ),
-          "warn",
-          { duration: 4500 }
-        );
-      } else {
-        toast(
-          tr(
-            "未探测到本机 127.0.0.1:3721（请确认当前在本机运行且已允许浏览器本地网络访问权限）",
-            "Local 127.0.0.1:3721 not reachable (ensure it is running on this PC and browser permission is allowed)"
-          ),
-          "warn",
-          { duration: 4500 }
-        );
-      }
-    } finally {
-      setProbingLocal(false);
-    }
-  };
   const moreMenuRef = useRef(null);
   const chatScrollRef = useRef(null);
 
@@ -1497,22 +1456,6 @@ export function DesktopApp({
 
           <span className="topbar-sep" aria-hidden="true" />
 
-          {canShowLocalDirect && (
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost"
-              disabled={probingLocal}
-              onClick={handleTryLocalDirect}
-              title={tr(
-                "探测同机 127.0.0.1:3721 并直连（零中继流量；首次需在浏览器提示框点「允许」，之后自动瞬跳）",
-                "Connect directly to local 127.0.0.1:3721 (zero relay traffic; grant browser permission once for auto-redirect)"
-              )}
-              style={{ whiteSpace: "nowrap" }}
-            >
-              <Icon name="bolt" size={13} />{" "}
-              {probingLocal ? tr("探测中…", "Probing…") : tr("本机直连", "Local Direct")}
-            </button>
-          )}
           <button
             type="button"
             className="topbar-icon-btn"
