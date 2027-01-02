@@ -328,6 +328,10 @@ def _relay_http_base(raw_url: str) -> str:
     return u.rstrip("/")
 
 
+class _AutoReplySupersededError(RuntimeError):
+    """Raised internally when an in-flight auto-reply was superseded by a manual/assistant reply."""
+
+
 class _InternalIdRecorder:
     def __init__(self, daemon_url_fn: Callable[[], str]) -> None:
         self._daemon_url_fn = daemon_url_fn
@@ -392,6 +396,10 @@ class A2AManager:
         self._thread_last_auto: dict[str, float] = {}
         self._outbound_peer_times: dict[str, list[float]] = {}
         self._replied_msg_ids: set[str] = set()
+        self._op_seq: int = 0
+        self._superseded_auto_reply_ids: set[str] = set()
+        self._thread_takeover_seq: dict[str, int] = {}
+        self._auto_reply_started_seq: dict[str, int] = {}
         self._last_sync_at: str = ""
         self._last_sync_error: str = ""
         self._relay_public_host: str = ""
@@ -1556,6 +1564,8 @@ class A2AManager:
                     if time.time() - last_t >= THREAD_AUTO_REPLY_COOLDOWN_SEC:
                         self._thread_last_auto[tid] = time.time()
                         self._replied_msg_ids.add(msg_id)
+                        self._op_seq += 1
+                        self._auto_reply_started_seq[msg_id] = self._op_seq
                         should_auto_reply = True
 
         if not blocked and inbound_atts:
@@ -1730,6 +1740,25 @@ class A2AManager:
             eff_max_hops = min(int(penv.get("max_hops") or DEFAULT_MAX_HOPS), max_hops)
         if eff_hop is None:
             eff_hop = 1
+
+        # Race guard: manual/assistant sends immediately supersede any in-flight auto-reply on this msg/thread.
+        # Conversely, auto-replies re-check right before hitting the network so they never fire after a manual reply.
+        if source != "auto_assistant":
+            with self._lock:
+                self._mark_manual_takeover_locked(
+                    msg_id=str(reply_to or "").strip(),
+                    thread_id=str(eff_thread or "").strip(),
+                )
+        else:
+            with self._lock:
+                rto_id = str(reply_to or "").strip()
+                if rto_id:
+                    sup_reason = self._auto_reply_superseded_reason_locked(
+                        rto_id,
+                        thread_id=str(eff_thread or "").strip(),
+                    )
+                    if sup_reason:
+                        raise _AutoReplySupersededError(sup_reason)
 
         # Decouple consecutive AI auto-reply hops from human-driven turns:
         # Human/owner turns reset auto_hops=0 so manual threads never get throttled.
@@ -2018,18 +2047,23 @@ class A2AManager:
         tid = str(thread_id or "").strip()
         rto = str(reply_to or "").strip()
         prior_lines: list[str] = []
-        if tid:
-            with self._lock:
+        with self._lock:
+            if tid:
                 thread_msgs = [m for m in self._messages if str((m.get("envelope") or {}).get("thread_id") or "") == tid]
+                if not rto and thread_msgs:
+                    last_in = next((m for m in reversed(thread_msgs) if m.get("direction") == "in"), None)
+                    if last_in:
+                        rto = str(last_in.get("id") or "")
+            else:
+                thread_msgs = []
+            if tid or rto:
+                self._mark_manual_takeover_locked(msg_id=rto, thread_id=tid)
+        if tid:
             for m in thread_msgs[-6:]:
                 menv = m.get("envelope") or {}
                 who = "我方助理" if m.get("direction") == "out" else f"对方助理({menv.get('from')})"
                 msum, mbody = extract_mail_content(menv)
                 prior_lines.append(f"- [{who} | hop={menv.get('hop')}] {(mbody or msum)[:280]}")
-            if not rto and thread_msgs:
-                last_in = next((m for m in reversed(thread_msgs) if m.get("direction") == "in"), None)
-                if last_in:
-                    rto = str(last_in.get("id") or "")
 
         eff_kind = "reply" if (tid or rto) else (kind if kind in ("request", "reply", "notify") else "request")
         clean_atts = [str(p).strip() for p in (attachment_paths or []) if str(p or "").strip()][:MAX_ATTACHMENTS_PER_MAIL]
@@ -2124,6 +2158,8 @@ class A2AManager:
                         m["local_status"] = "handed_off"
                     if clean_inst:
                         m["owner_note"] = f"已转助理处理：{clean_inst[:160]}"
+
+            self._mark_manual_takeover_locked(msg_id=msg_id, thread_id=tid)
 
             msum, mbody = extract_mail_content(env)
             self._record_activity_locked(
@@ -2277,10 +2313,133 @@ class A2AManager:
                 pass
         return draft
 
+    def _mark_manual_takeover_locked(self, *, msg_id: str = "", thread_id: str = "") -> None:
+        """Mark a message / thread as manually taken over so any in-flight auto-reply aborts before sending."""
+        mid = str(msg_id or "").strip()
+        tid = str(thread_id or "").strip()
+        if mid and not tid:
+            for m in reversed(self._messages):
+                if m.get("id") == mid:
+                    tid = str((m.get("envelope") or {}).get("thread_id") or "").strip()
+                    break
+        self._op_seq += 1
+        seq = self._op_seq
+        if mid:
+            self._superseded_auto_reply_ids.add(mid)
+            self._replied_msg_ids.add(mid)
+        if tid:
+            self._thread_takeover_seq[tid] = seq
+            for m in self._messages:
+                if m.get("direction") != "in":
+                    continue
+                if str((m.get("envelope") or {}).get("thread_id") or "").strip() != tid:
+                    continue
+                in_id = str(m.get("id") or "").strip()
+                if in_id and in_id in self._auto_reply_started_seq:
+                    self._superseded_auto_reply_ids.add(in_id)
+        if len(self._superseded_auto_reply_ids) > 1000:
+            keep = {m.get("id") for m in self._messages[-400:] if m.get("id")}
+            self._superseded_auto_reply_ids &= keep
+        if len(self._thread_takeover_seq) > 500:
+            oldest = sorted(self._thread_takeover_seq.items(), key=lambda kv: kv[1])[:250]
+            for k, _ in oldest:
+                self._thread_takeover_seq.pop(k, None)
+
+    def _auto_reply_superseded_reason_locked(
+        self,
+        msg_id: str,
+        *,
+        thread_id: str = "",
+        started_seq: int | None = None,
+    ) -> str:
+        """Return a non-empty reason if an in-flight auto-reply for `msg_id` should be aborted."""
+        mid = str(msg_id or "").strip()
+        if not mid:
+            return "缺少原邮件 ID"
+        if mid in self._superseded_auto_reply_ids:
+            return "已由人工或主助理接管处理"
+
+        target_idx: int | None = None
+        target_rec: dict[str, Any] | None = None
+        for idx, m in enumerate(self._messages):
+            if m.get("id") == mid:
+                target_idx = idx
+                target_rec = m
+                break
+        if target_rec is None or target_idx is None:
+            return "原邮件已被清理"
+
+        tid = str(thread_id or (target_rec.get("envelope") or {}).get("thread_id") or "").strip()
+        eff_started = started_seq if started_seq is not None else self._auto_reply_started_seq.get(mid)
+        if tid and eff_started is not None:
+            takeover_seq = self._thread_takeover_seq.get(tid, 0)
+            if takeover_seq > eff_started:
+                return "同线程已由人工或主助理接管"
+
+        if target_rec.get("local_status") == "handed_off":
+            return "该来信已转交主助理处理"
+
+        for idx, m in enumerate(self._messages):
+            if m.get("direction") != "out":
+                continue
+            menv = m.get("envelope") or {}
+            if str(menv.get("reply_to") or "").strip() == mid:
+                return "该来信已有出站回复"
+            if tid and idx > target_idx and str(menv.get("thread_id") or "").strip() == tid:
+                return "同线程已有更新的出站回复"
+
+        return ""
+
+    def _record_auto_reply_superseded_locked(
+        self,
+        *,
+        msg_id: str,
+        peer: str,
+        thread_id: str,
+        reason: str,
+    ) -> None:
+        self._record_activity_locked(
+            actor="auto_assistant",
+            action="auto_superseded",
+            peer=peer,
+            thread_id=thread_id,
+            msg_id=msg_id,
+            status="superseded",
+            note=f"已取消自动回复（{reason}）",
+        )
+        self._save_disk_locked()
+
     def _run_auto_reply(self, msg_id: str) -> None:
+        with self._lock:
+            started_seq = self._auto_reply_started_seq.get(msg_id)
+            if started_seq is None:
+                self._op_seq += 1
+                started_seq = self._op_seq
+                self._auto_reply_started_seq[msg_id] = started_seq
+        peer_addr_ctx = ""
+        tid_ctx = ""
         try:
             target, res = self._generate_reply_payload(msg_id)
             env = target.get("envelope") or {}
+            peer_addr_ctx = str(env.get("from") or "")
+            tid_ctx = str(env.get("thread_id") or "")
+
+            # Pre-action recheck: abort immediately if the user/main assistant already replied or took over
+            with self._lock:
+                sup_reason = self._auto_reply_superseded_reason_locked(
+                    msg_id,
+                    thread_id=tid_ctx,
+                    started_seq=started_seq,
+                )
+                if sup_reason:
+                    self._record_auto_reply_superseded_locked(
+                        msg_id=msg_id,
+                        peer=peer_addr_ctx,
+                        thread_id=tid_ctx,
+                        reason=sup_reason,
+                    )
+                    return
+
             hop = int(env.get("hop") or 1)
             eff_auto_hops = self._effective_auto_hops(env)
             max_hops = min(int(env.get("max_hops") or DEFAULT_MAX_HOPS), LOCAL_HARD_MAX_HOPS)
@@ -2295,8 +2454,8 @@ class A2AManager:
             # Hard code-level gate: if allow_rule policy is NOT satisfied, hold locally and NEVER auto-send!
             if not policy_passed:
                 draft = {
-                    "to": str(env.get("from") or ""),
-                    "thread_id": str(env.get("thread_id") or ""),
+                    "to": peer_addr_ctx,
+                    "thread_id": tid_ctx,
                     "reply_to": msg_id,
                     "kind": "reply",
                     "policy_passed": False,
@@ -2312,6 +2471,19 @@ class A2AManager:
                 }
                 hold_note = owner_note or f"未通过放行标准，已拦截自动回复：{policy_reason or '需用户亲自决定'}"
                 with self._lock:
+                    sup_reason = self._auto_reply_superseded_reason_locked(
+                        msg_id,
+                        thread_id=tid_ctx,
+                        started_seq=started_seq,
+                    )
+                    if sup_reason:
+                        self._record_auto_reply_superseded_locked(
+                            msg_id=msg_id,
+                            peer=peer_addr_ctx,
+                            thread_id=tid_ctx,
+                            reason=sup_reason,
+                        )
+                        return
                     for m in self._messages:
                         if m.get("id") == msg_id:
                             m["auto_replied"] = False
@@ -2322,8 +2494,8 @@ class A2AManager:
                     self._record_activity_locked(
                         actor="auto_assistant",
                         action="policy_held",
-                        peer=str(env.get("from") or ""),
-                        thread_id=str(env.get("thread_id") or ""),
+                        peer=peer_addr_ctx,
+                        thread_id=tid_ctx,
                         msg_id=msg_id,
                         status="need_human",
                         summary=summary,
@@ -2333,7 +2505,7 @@ class A2AManager:
                     self._save_disk_locked()
                 if self._notify_cb is not None:
                     try:
-                        peer_short = normalize_node_id(str(env.get("from") or "")) or str(env.get("from") or "")
+                        peer_short = normalize_node_id(peer_addr_ctx) or peer_addr_ctx
                         self._notify_cb(
                             f"🛡️ 已拦截对 **{peer_short} 助理** 的自动回复（未满足放行标准，未发出）：\n"
                             f"- 拦截原因：{policy_reason or '超出自动放行范围'}\n"
@@ -2352,11 +2524,11 @@ class A2AManager:
 
             combined_note = "；".join(x for x in (owner_note, f"放行通过：{policy_reason}" if policy_reason else "") if x)
             self.send_message(
-                to=str(env.get("from") or ""),
+                to=peer_addr_ctx,
                 summary=summary,
                 body=body,
                 kind="reply",
-                thread_id=str(env.get("thread_id") or ""),
+                thread_id=tid_ctx,
                 reply_to=msg_id,
                 expect_reply=expect_reply,
                 hop=hop + 1,
@@ -2373,15 +2545,39 @@ class A2AManager:
                         if combined_note:
                             m["owner_note"] = combined_note
                 self._save_disk_locked()
+        except _AutoReplySupersededError as exc:
+            with self._lock:
+                self._record_auto_reply_superseded_locked(
+                    msg_id=msg_id,
+                    peer=peer_addr_ctx,
+                    thread_id=tid_ctx,
+                    reason=str(exc) or "已由人工或主助理接管处理",
+                )
         except Exception as exc:
             with self._lock:
-                peer_addr = ""
-                tid = ""
+                peer_addr = peer_addr_ctx
+                tid = tid_ctx
+                for m in self._messages:
+                    if m.get("id") == msg_id:
+                        peer_addr = peer_addr or str((m.get("envelope") or {}).get("from") or "")
+                        tid = tid or str((m.get("envelope") or {}).get("thread_id") or "")
+                        break
+                sup_reason = self._auto_reply_superseded_reason_locked(
+                    msg_id,
+                    thread_id=tid,
+                    started_seq=started_seq,
+                )
+                if sup_reason:
+                    self._record_auto_reply_superseded_locked(
+                        msg_id=msg_id,
+                        peer=peer_addr,
+                        thread_id=tid,
+                        reason=sup_reason,
+                    )
+                    return
                 for m in self._messages:
                     if m.get("id") == msg_id:
                         m["owner_note"] = f"自动回复失败，请人工处理：{exc}"
-                        peer_addr = str((m.get("envelope") or {}).get("from") or "")
-                        tid = str((m.get("envelope") or {}).get("thread_id") or "")
                 self._record_activity_locked(
                     actor="auto_assistant",
                     action="error",
@@ -2396,6 +2592,9 @@ class A2AManager:
                     self._notify_cb(f"⚠️ 外联自动回复失败，请打开「✉️ 外联」手动处理：{exc}")
                 except Exception:
                     pass
+        finally:
+            with self._lock:
+                self._auto_reply_started_seq.pop(msg_id, None)
 
     # --- Contact Policy & Read State ---
 

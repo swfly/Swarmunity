@@ -677,3 +677,201 @@ def test_a2a_manual_contact_add_and_delete(tmp_path: Path):
     assert slim_st["threads"][0]["message_count"] == 1
     assert slim_st["threads"][0]["messages"] == []
     assert slim_st["threads"][0]["last_preview"]
+
+
+def test_a2a_auto_reply_aborted_when_manual_reply_or_takeover_happens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: an in-flight slow auto-reply MUST NOT send or alert once owner/assistant replies or takes over."""
+    store_file = tmp_path / "a2a_mail.json"
+    notifies: list[str] = []
+    sent_payloads: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        def json(self):
+            return {"ok": True, "pushed": True, "from": self._payload["from"], "to": self._payload["to"]}
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            sent_payloads.append(dict(json or {}))
+            return _FakeResp(json or {})
+
+    monkeypatch.setattr(a2a.httpx, "Client", _FakeClient)
+
+    mgr = a2a.A2AManager(
+        store_path=store_file,
+        relay_cfg_fn=lambda: {"relay_url": "https://relay.test", "node_id": "selfnode", "secret": "sec"},
+        notify_cb=lambda msg: notifies.append(msg),
+        enable_bg_sync=False,
+    )
+    mgr.add_contact("peer", reply_mode="auto_readonly")
+
+    # Case 1: Owner/assistant sends a manual reply while _run_auto_reply is still generating
+    in_env_1 = build_envelope(
+        from_addr="peer",
+        to_addr="selfnode",
+        kind="request",
+        summary="手机点开 HTML 预览没画面",
+        body="帮忙看看怎么打开？",
+        thread_id="thr_race_1",
+        expect_reply=True,
+    )
+    # Suppress background thread auto-start so we can drive the exact race deterministically
+    started_threads: list[str] = []
+    orig_thread = a2a.threading.Thread
+
+    def _capture_thread(*args, **kwargs):
+        if kwargs.get("name") == "zl-a2a-autoreply":
+            started_threads.append(kwargs["args"][0])
+            class _Noop:
+                def start(self):
+                    pass
+            return _Noop()
+        return orig_thread(*args, **kwargs)
+
+    monkeypatch.setattr(a2a.threading, "Thread", _capture_thread)
+    res_in1 = mgr.handle_inbound(in_env_1)
+    assert res_in1["auto_reply_triggered"] is True
+    msg_id_1 = in_env_1["id"]
+    assert started_threads == [msg_id_1]
+
+    def _slow_gen_case1(mid: str):
+        # Simulate user/assistant replying while LLM was thinking
+        mgr.send_message(
+            to="peer",
+            summary="请升级到最新版即可手机预览",
+            body="升级 Swarmunity 到最新版即可直接预览 HTML。",
+            kind="reply",
+            thread_id="thr_race_1",
+            reply_to=mid,
+            expect_reply=False,
+            source="assistant_ctl",
+        )
+        target = next(m for m in mgr._messages if m.get("id") == mid)
+        return target, {
+            "policy_passed": True,
+            "policy_reason": "public qa",
+            "status": "answered",
+            "expect_reply": False,
+            "summary": "建议换电脑浏览器打开",
+            "body": "手机预览不支持脚本，请用电脑浏览器打开。",
+        }
+
+    monkeypatch.setattr(mgr, "_generate_reply_payload", _slow_gen_case1)
+    mgr._run_auto_reply(msg_id_1)
+
+    # Only the manual reply was sent; the stale auto-reply was suppressed!
+    assert len(sent_payloads) == 1
+    assert "升级" in sent_payloads[0]["summary"]
+    t1_msgs = [m for m in mgr._messages if (m.get("envelope") or {}).get("thread_id") == "thr_race_1"]
+    assert len([m for m in t1_msgs if m.get("direction") == "out"]) == 1
+    in1_rec = next(m for m in t1_msgs if m.get("id") == msg_id_1)
+    assert in1_rec["auto_replied"] is False
+    assert any(act.get("action") == "auto_superseded" and act.get("msg_id") == msg_id_1 for act in mgr._activity_log)
+
+    # Case 2: Owner clicks Handoff while auto-reply is generating (even if policy_passed=False -> no stale policy_held)
+    in_env_2 = build_envelope(
+        from_addr="peer",
+        to_addr="selfnode",
+        kind="request",
+        summary="第二轮消息",
+        body="能帮我看个问题吗？",
+        thread_id="thr_race_2",
+        expect_reply=True,
+    )
+    mgr.handle_inbound(in_env_2)
+    msg_id_2 = in_env_2["id"]
+    notifies_before_2 = len(notifies)
+
+    def _slow_gen_case2(mid: str):
+        mgr.build_handoff_prompt(mid, "我来亲自交代怎么回")
+        target = next(m for m in mgr._messages if m.get("id") == mid)
+        return target, {
+            "policy_passed": False,
+            "policy_reason": "需人工确认",
+            "status": "need_human",
+            "summary": "过时拦截草稿",
+            "body": "过时拦截草稿",
+        }
+
+    monkeypatch.setattr(mgr, "_generate_reply_payload", _slow_gen_case2)
+    mgr._run_auto_reply(msg_id_2)
+
+    assert len(sent_payloads) == 1  # Still no auto-send
+    assert len(notifies) == notifies_before_2  # No stale "已拦截自动回复" popup
+    in2_rec = next(m for m in mgr._messages if m.get("id") == msg_id_2)
+    assert in2_rec["local_status"] == "handed_off"
+    assert in2_rec["draft"] is None
+
+    # Case 3: Owner uses build_compose_instruction_prompt on thread (no reply_to sent yet) -> cancels in-flight auto-reply
+    in_env_3 = build_envelope(
+        from_addr="peer",
+        to_addr="selfnode",
+        kind="request",
+        summary="第三轮消息",
+        body="顺便问一下进度",
+        thread_id="thr_race_3",
+        expect_reply=True,
+    )
+    mgr.handle_inbound(in_env_3)
+    msg_id_3 = in_env_3["id"]
+
+    def _slow_gen_case3(mid: str):
+        mgr.build_compose_instruction_prompt(to="peer", instruction="告诉她明天好", thread_id="thr_race_3")
+        target = next(m for m in mgr._messages if m.get("id") == mid)
+        return target, {
+            "policy_passed": True,
+            "policy_reason": "ok",
+            "status": "answered",
+            "summary": "自动回复过时内容",
+            "body": "自动回复过时内容",
+        }
+
+    monkeypatch.setattr(mgr, "_generate_reply_payload", _slow_gen_case3)
+    mgr._run_auto_reply(msg_id_3)
+    assert len(sent_payloads) == 1
+
+    # Case 4: A brand-new inbound message in thr_race_1 AFTER Case 1's manual reply STILL auto-replies normally!
+    mgr._thread_last_auto["thr_race_1"] = 0.0  # bypass 5s cooldown for test
+    in_env_4 = build_envelope(
+        from_addr="peer",
+        to_addr="selfnode",
+        kind="request",
+        summary="新问题",
+        body="升级完可以打开了，顺便问个公开小问题",
+        thread_id="thr_race_1",
+        expect_reply=True,
+    )
+    res_in4 = mgr.handle_inbound(in_env_4)
+    assert res_in4["auto_reply_triggered"] is True
+    msg_id_4 = in_env_4["id"]
+
+    def _gen_case4(mid: str):
+        target = next(m for m in mgr._messages if m.get("id") == mid)
+        return target, {
+            "policy_passed": True,
+            "policy_reason": "ok",
+            "status": "answered",
+            "expect_reply": False,
+            "summary": "正常自动回复",
+            "body": "正常自动回复内容",
+        }
+
+    monkeypatch.setattr(mgr, "_generate_reply_payload", _gen_case4)
+    mgr._run_auto_reply(msg_id_4)
+    assert len(sent_payloads) == 2
+    assert sent_payloads[-1]["reply_to"] == msg_id_4
+    in4_rec = next(m for m in mgr._messages if m.get("id") == msg_id_4)
+    assert in4_rec["auto_replied"] is True

@@ -28,6 +28,7 @@ const STATUS_BADGE_LABELS = {
 
 const ACTIVITY_META = {
   auto_replied: { icon: "bolt", zh: "自动回复", en: "Auto-Replied", color: "var(--jade)" },
+  auto_superseded: { icon: "ban", zh: "已取消自动回复", en: "Auto-Reply Cancelled", color: "var(--text-muted)" },
   policy_held: { icon: "shield", zh: "放行拦截", en: "Held by Policy", color: "var(--coral)" },
   handoff: { icon: "sparkle", zh: "转交助理", en: "Handed Off", color: "var(--indigo)" },
   sent: { icon: "upload", zh: "已发邮件", en: "Sent", color: "var(--amber)" },
